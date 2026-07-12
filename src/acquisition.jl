@@ -11,28 +11,79 @@ mutable struct ALCWorkspace{T}
     Kikx::Vector{T}
     gvec::Vector{T}
     kxy::Vector{T}
+    kx_batch::Matrix{T}
+    Kikx_batch::Matrix{T}
 end
 
-ALCWorkspace{T}() where {T} = ALCWorkspace{T}(T[], Matrix{T}(undef, 0, 0), T[], T[], T[], T[])
+ALCWorkspace{T}() where {T} = ALCWorkspace{T}(T[], Matrix{T}(undef, 0, 0), T[], T[], T[], T[],
+                                                Matrix{T}(undef, 0, 0), Matrix{T}(undef, 0, 0))
 
-function _ensure_alc_workspace!(work::ALCWorkspace{T}, n::Int, n_ref::Int) where {T}
-    if length(work.kx) != n
-        resize!(work.kx, n)
-        resize!(work.Kikx, n)
-        resize!(work.gvec, n)
-        resize!(work.k_ref_vec, n)
+const _ALC_BATCH_SIZE = 128
+# Below this local design size, per-candidate small matvecs beat batch GEMM.
+const _ALC_SMALL_N = 48
+
+"""
+    _preallocate_alc_workspace!(work, n_cap, n_ref_cap, n_cand_cap)
+
+Grow ALC workspace once to cover the full local-design capacity so sequential
+steps do not reallocate as `n` and candidate counts change.
+"""
+function _preallocate_alc_workspace!(work::ALCWorkspace{T}, n_cap::Int, n_ref_cap::Int,
+                                     n_cand_cap::Int) where {T}
+    n_cap = max(n_cap, 1)
+    if length(work.kx) < n_cap
+        resize!(work.kx, n_cap)
+        resize!(work.Kikx, n_cap)
+        resize!(work.gvec, n_cap)
+        resize!(work.k_ref_vec, n_cap)
     end
-    if n_ref > 1
-        if size(work.k_ref, 1) != n || size(work.k_ref, 2) != n_ref
-            work.k_ref = Matrix{T}(undef, n, n_ref)
+    if n_ref_cap > 1
+        if size(work.k_ref, 1) < n_cap || size(work.k_ref, 2) < n_ref_cap
+            work.k_ref = Matrix{T}(undef, n_cap, n_ref_cap)
         end
-        if length(work.kxy) != n_ref
-            resize!(work.kxy, n_ref)
+        if length(work.kxy) < n_ref_cap
+            resize!(work.kxy, n_ref_cap)
         end
-    elseif length(work.kxy) != 0
-        resize!(work.kxy, 0)
+    end
+    batch_cols = min(max(n_cand_cap, 1), _ALC_BATCH_SIZE)
+    if size(work.kx_batch, 1) < n_cap || size(work.kx_batch, 2) < batch_cols
+        work.kx_batch = Matrix{T}(undef, n_cap, batch_cols)
+        work.Kikx_batch = Matrix{T}(undef, n_cap, batch_cols)
     end
     return work
+end
+
+function _ensure_alc_workspace!(work::ALCWorkspace{T}, n::Int, n_ref::Int) where {T}
+    if length(work.kx) < n
+        # Grow with spare capacity so sequential n→n+1 steps do not realloc each time
+        new_len = max(n, max(length(work.kx) * 2, 16))
+        resize!(work.kx, new_len)
+        resize!(work.Kikx, new_len)
+        resize!(work.gvec, new_len)
+        resize!(work.k_ref_vec, new_len)
+    end
+    if n_ref > 1
+        if size(work.k_ref, 1) < n || size(work.k_ref, 2) < n_ref
+            rows = max(n, size(work.k_ref, 1), 1)
+            cols = max(n_ref, size(work.k_ref, 2), 1)
+            work.k_ref = Matrix{T}(undef, rows, cols)
+        end
+        if length(work.kxy) < n_ref
+            resize!(work.kxy, max(n_ref, max(length(work.kxy) * 2, 4)))
+        end
+    end
+    return work
+end
+
+function _ensure_alc_batch_workspace!(work::ALCWorkspace{T}, n::Int, n_cand::Int) where {T}
+    batch_size = min(n_cand, _ALC_BATCH_SIZE)
+    if size(work.kx_batch, 1) < n || size(work.kx_batch, 2) < batch_size
+        rows = max(n, size(work.kx_batch, 1), 1)
+        cols = max(batch_size, size(work.kx_batch, 2), 1)
+        work.kx_batch = Matrix{T}(undef, rows, cols)
+        work.Kikx_batch = Matrix{T}(undef, rows, cols)
+    end
+    return batch_size
 end
 
 # ============================================================================
@@ -88,6 +139,19 @@ end
 @inline function _matvec_small!(y::AbstractVector{T}, A::AbstractMatrix{T},
                                 x::AbstractVector{T}) where {T}
     n = size(A, 1)
+    @inbounds for i in 1:n
+        acc = zero(T)
+        @turbo for j in 1:n
+            acc += A[i, j] * x[j]
+        end
+        y[i] = acc
+    end
+    return y
+end
+
+# Allow @view gvec / kx of length n (parent may be longer)
+@inline function _matvec_small!(y::AbstractVector{T}, A::AbstractMatrix{T},
+                                x::AbstractVector{T}, n::Int) where {T}
     @inbounds for i in 1:n
         acc = zero(T)
         @turbo for j in 1:n
@@ -168,6 +232,26 @@ function _compute_kernel_vector_row!(k::AbstractVector{T}, X1::AbstractMatrix{T}
     return k
 end
 
+function _compute_kernel_candidates!(K::AbstractMatrix{T}, X::AbstractMatrix{T},
+                                     Xcand::AbstractMatrix{T},
+                                     cand_idx::AbstractVector{<:Integer},
+                                     first::Int, count::Int, d::T) where {T}
+    n, m = size(X)
+    inv_d = one(T) / d
+    @inbounds for col in 1:count
+        idx = cand_idx[first + col - 1]
+        for i in 1:n
+            dist_sq = zero(T)
+            @turbo for j in 1:m
+                diff = X[i, j] - Xcand[idx, j]
+                dist_sq += diff * diff
+            end
+            K[i, col] = exp(-dist_sq * inv_d)
+        end
+    end
+    return K
+end
+
 # ============================================================================
 # ALC inner computation
 # ============================================================================
@@ -177,7 +261,7 @@ end
 
 Compute the ALC sum using SIMD-optimized loops.
 """
-function _alc_inner_sum(k_ref::Matrix{T}, gvec::Vector{T}, kxy::AbstractVector{T},
+function _alc_inner_sum(k_ref::AbstractMatrix{T}, gvec::AbstractVector{T}, kxy::AbstractVector{T},
                         mui::T, inv_mui::T, phi::T, df::T, n::Int, n_ref::Int) where {T}
     alc_sum = zero(T)
     @inbounds for j in 1:n_ref
@@ -206,6 +290,51 @@ function _alc_gp_idx!(alc::AbstractVector{T}, gp::GP{T},
     return _alc_gp_idx!(alc, gp, Xcand, cand_idx, Xref, work)
 end
 
+function _alc_score_candidate!(alc::AbstractVector{T}, i::Int, idx::Int,
+                               kx::AbstractVector{T}, Kikx::AbstractVector{T},
+                               gvec::AbstractVector{T}, kxy::AbstractVector{T},
+                               k_ref_vec::AbstractVector{T}, k_ref::AbstractMatrix{T},
+                               gp::GP{T}, Xcand::AbstractMatrix{T}, Xref::AbstractMatrix{T},
+                               n::Int, n_ref::Int, m::Int, df::T, df_rat::T, inv_d::T) where {T}
+    # mui = 1 + g - kx' * Ki * kx
+    dot_kx = zero(T)
+    @turbo for j in 1:n
+        dot_kx += kx[j] * Kikx[j]
+    end
+    mui = one(T) + gp.g - dot_kx
+
+    if mui <= sqrt(eps(T))
+        alc[i] = T(-Inf)
+        return
+    end
+
+    inv_mui = one(T) / mui
+    @turbo for j in 1:n
+        gvec[j] = -Kikx[j] * inv_mui
+    end
+
+    if n_ref == 1
+        dist_sq = zero(T)
+        @turbo for j in 1:m
+            diff = Xref[1, j] - Xcand[idx, j]
+            dist_sq += diff * diff
+        end
+        kxy_val = exp(-dist_sq * inv_d)
+
+        kg = zero(T)
+        @turbo for j in 1:n
+            kg += k_ref_vec[j] * gvec[j]
+        end
+        ktKikx = kg * kg * mui + 2 * kg * kxy_val + kxy_val * kxy_val * inv_mui
+        alc[i] = (gp.phi / df) * df_rat * ktKikx
+    else
+        _compute_kernel_vector_row!(kxy, Xref, Xcand, idx, gp.d)
+        alc_sum = _alc_inner_sum(k_ref, gvec, kxy, mui, inv_mui, gp.phi, df, n, n_ref)
+        alc[i] = alc_sum * df_rat / n_ref
+    end
+    return
+end
+
 function _alc_gp_idx!(alc::AbstractVector{T}, gp::GP{T},
                       Xcand::AbstractMatrix{T},
                       cand_idx::AbstractVector{<:Integer},
@@ -217,78 +346,58 @@ function _alc_gp_idx!(alc::AbstractVector{T}, gp::GP{T},
 
     _ensure_alc_workspace!(work, n, n_ref)
 
-    # Pre-compute k(X, Xref)
+    # Pre-compute k(X, Xref) into capacity-backed buffers (use leading n / n_ref)
+    k_ref_vec = @view work.k_ref_vec[1:n]
     if n_ref == 1
-        k_ref_vec = work.k_ref_vec
         _compute_kernel_vector_row!(k_ref_vec, gp.X, Xref, 1, gp.d)
+        k_ref = work.k_ref  # unused for n_ref==1
     else
-        k_ref = work.k_ref
+        k_ref = @view work.k_ref[1:n, 1:n_ref]
         _compute_kernel_isotropic!(k_ref, gp.X, Xref, gp.d)
     end
 
-    # Use cached Ki (already computed and stored in GP struct)
-    Ki = Symmetric(gp.Ki)
-
-    # Workspace vectors
-    kx = work.kx
-    Kikx = work.Kikx
-    gvec = work.gvec
-    kxy = work.kxy
+    gvec = @view work.gvec[1:n]
+    kxy = n_ref > 1 ? (@view work.kxy[1:n_ref]) : work.kxy
 
     df_rat = df / (df - 2)
     inv_d = one(T) / gp.d
     m = size(gp.X, 2)
 
-    @inbounds for (i, idx) in enumerate(cand_idx)
-        # kx = k(X, Xcand[idx,:])
-        _compute_kernel_vector_row!(kx, gp.X, Xcand, idx, gp.d)
+    n_cand = length(cand_idx)
+    n_cand == 0 && return alc
 
-        # Kikx = Ki * kx (in-place)
-        if n <= 64
+    # Local designs keep n small; sequential small matvecs beat batch GEMM there.
+    # For larger n, batch GEMM amortizes BLAS overhead.
+    if n <= _ALC_SMALL_N
+        kx = @view work.kx[1:n]
+        Kikx = @view work.Kikx[1:n]
+        @inbounds for (i, idx) in enumerate(cand_idx)
+            _compute_kernel_vector_row!(kx, gp.X, Xcand, idx, gp.d)
             _matvec_small!(Kikx, gp.Ki, kx)
-        else
-            mul!(Kikx, Ki, kx)
+            _alc_score_candidate!(alc, i, idx, kx, Kikx, gvec, kxy, k_ref_vec, k_ref,
+                                  gp, Xcand, Xref, n, n_ref, m, df, df_rat, inv_d)
         end
+    else
+        Ki = Symmetric(gp.Ki)
+        batch_size = _ensure_alc_batch_workspace!(work, n, n_cand)
+        kx_batch = work.kx_batch
+        Kikx_batch = work.Kikx_batch
 
-        # mui = 1 + g - kx' * Ki * kx
-        dot_kx = zero(T)
-        @turbo for j in 1:n
-            dot_kx += kx[j] * Kikx[j]
-        end
-        mui = one(T) + gp.g - dot_kx
+        @inbounds for first in 1:batch_size:n_cand
+            count = min(batch_size, n_cand - first + 1)
+            kx_block = @view kx_batch[1:n, 1:count]
+            Kikx_block = @view Kikx_batch[1:n, 1:count]
+            _compute_kernel_candidates!(kx_block, gp.X, Xcand, cand_idx, first, count, gp.d)
+            mul!(Kikx_block, Ki, kx_block)
 
-        if mui <= sqrt(eps(T))
-            alc[i] = T(-Inf)
-            continue
-        end
-
-        inv_mui = one(T) / mui
-        @turbo for j in 1:n
-            gvec[j] = -Kikx[j] * inv_mui
-        end
-
-        if n_ref == 1
-            # kxy scalar
-            dist_sq = zero(T)
-            @turbo for j in 1:m
-                diff = Xref[1, j] - Xcand[idx, j]
-                dist_sq += diff * diff
+            for col in 1:count
+                i = first + col - 1
+                idx = cand_idx[i]
+                kx = @view kx_batch[1:n, col]
+                Kikx = @view Kikx_batch[1:n, col]
+                _alc_score_candidate!(alc, i, idx, kx, Kikx, gvec, kxy, k_ref_vec, k_ref,
+                                      gp, Xcand, Xref, n, n_ref, m, df, df_rat, inv_d)
             end
-            kxy_val = exp(-dist_sq * inv_d)
-
-            kg = zero(T)
-            k_ref_vec = work.k_ref_vec
-            @turbo for j in 1:n
-                kg += k_ref_vec[j] * gvec[j]
-            end
-            ktKikx = kg * kg * mui + 2 * kg * kxy_val + kxy_val * kxy_val * inv_mui
-            alc[i] = (gp.phi / df) * df_rat * ktKikx
-        else
-            # kxy = k(Xcand[idx,:], Xref)
-            _compute_kernel_vector_row!(kxy, Xref, Xcand, idx, gp.d)
-            k_ref = work.k_ref
-            alc_sum = _alc_inner_sum(k_ref, gvec, kxy, mui, inv_mui, gp.phi, df, n, n_ref)
-            alc[i] = alc_sum * df_rat / n_ref
         end
     end
 
@@ -482,23 +591,21 @@ function _alc_gp_idx!(alc::AbstractVector{T}, gp::GPsep{T},
 
     _ensure_alc_workspace!(work, n, n_ref)
 
-    # Pre-compute k(X, Xref) using separable kernel
+    # Pre-compute k(X, Xref) using separable kernel into capacity-backed buffers
+    k_ref_vec = @view work.k_ref_vec[1:n]
     if n_ref == 1
-        k_ref_vec = work.k_ref_vec
         _compute_kernel_vector_row_sep!(k_ref_vec, gp.X, Xref, 1, gp.d)
-    else
         k_ref = work.k_ref
+    else
+        k_ref = @view work.k_ref[1:n, 1:n_ref]
         _compute_kernel_sep!(k_ref, gp.X, Xref, gp.d)
     end
 
-    # Use cached Ki (already computed and stored in GP struct)
     Ki = Symmetric(gp.Ki)
-
-    # Workspace vectors
-    kx = work.kx
-    Kikx = work.Kikx
-    gvec = work.gvec
-    kxy = work.kxy
+    kx = @view work.kx[1:n]
+    Kikx = @view work.Kikx[1:n]
+    gvec = @view work.gvec[1:n]
+    kxy = n_ref > 1 ? (@view work.kxy[1:n_ref]) : work.kxy
 
     df_rat = df / (df - 2)
     m = size(gp.X, 2)
@@ -507,7 +614,7 @@ function _alc_gp_idx!(alc::AbstractVector{T}, gp::GPsep{T},
         # kx = k(X, Xcand[idx,:]) using separable kernel
         _compute_kernel_vector_row_sep!(kx, gp.X, Xcand, idx, gp.d)
 
-        # Kikx = Ki * kx (in-place)
+        # Kikx = Ki * kx (in-place); local designs stay small
         if n <= 64
             _matvec_small!(Kikx, gp.Ki, kx)
         else
@@ -541,7 +648,6 @@ function _alc_gp_idx!(alc::AbstractVector{T}, gp::GPsep{T},
             kxy_val = exp(-dist_sq)
 
             kg = zero(T)
-            k_ref_vec = work.k_ref_vec
             @turbo for j in 1:n
                 kg += k_ref_vec[j] * gvec[j]
             end
@@ -550,7 +656,6 @@ function _alc_gp_idx!(alc::AbstractVector{T}, gp::GPsep{T},
         else
             # kxy = k(Xcand[idx,:], Xref) using separable kernel
             _compute_kernel_vector_row_sep!(kxy, Xref, Xcand, idx, gp.d)
-            k_ref = work.k_ref
             alc_sum = _alc_inner_sum(k_ref, gvec, kxy, mui, inv_mui, gp.phi, df, n, n_ref)
             alc[i] = alc_sum * df_rat / n_ref
         end

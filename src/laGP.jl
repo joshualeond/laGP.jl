@@ -68,6 +68,7 @@ include("types.jl")
 include("gp.jl")
 include("mle.jl")
 include("acquisition.jl")
+include("sequential_acquisition.jl")
 include("local_gp.jl")
 
 end # module laGP

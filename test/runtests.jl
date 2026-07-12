@@ -12,5 +12,6 @@ using Test
     include("test_wingwt_reference.jl")
     include("test_mle.jl")
     include("test_acquisition.jl")
+    include("test_sequential_alc.jl")
     include("test_local_gp.jl")
 end

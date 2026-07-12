@@ -106,6 +106,60 @@ function _kernelmatrix_sep_train!(K::Matrix{T}, X::Matrix{T}, d::Vector{T}) wher
 end
 
 """
+    _kernelmatrix_iso_train!(K, X, d)
+
+Build an isotropic squared-exponential kernel matrix in-place.
+"""
+function _kernelmatrix_iso_train!(K::Matrix{T}, X::Matrix{T}, d::T) where {T}
+    n, m = size(X)
+    @assert size(K) == (n, n) "K must be n x n"
+    inv_d = one(T) / d
+
+    @inbounds for i in 1:n
+        K[i, i] = one(T)
+    end
+    @inbounds for i in 1:(n - 1)
+        for j in (i + 1):n
+            dist_sq = zero(T)
+            @turbo for k in 1:m
+                diff = X[i, k] - X[j, k]
+                dist_sq += diff * diff
+            end
+            kij = exp(-dist_sq * inv_d)
+            K[i, j] = kij
+            K[j, i] = kij
+        end
+    end
+    return K
+end
+
+"""
+    _kernelmatrix_iso_cross!(Kxy, X, XX, d)
+
+Build isotropic cross-covariance matrix in-place:
+Kxy[i,j] = exp(-||X[i,:] - XX[j,:]||² / d)
+"""
+function _kernelmatrix_iso_cross!(Kxy::Matrix{T}, X::Matrix{T}, XX::Matrix{T}, d::T) where {T}
+    n, m = size(X)
+    n_test = size(XX, 1)
+    @assert size(XX, 2) == m "XX must have same number of columns as X"
+    @assert size(Kxy, 1) == n && size(Kxy, 2) == n_test "Kxy must be n x n_test"
+    inv_d = one(T) / d
+
+    @inbounds for j in 1:n_test
+        for i in 1:n
+            dist_sq = zero(T)
+            @turbo for k in 1:m
+                diff = X[i, k] - XX[j, k]
+                dist_sq += diff * diff
+            end
+            Kxy[i, j] = exp(-dist_sq * inv_d)
+        end
+    end
+    return Kxy
+end
+
+"""
     _kernelmatrix_sep_cross!(Kxy, X, XX, d)
 
 Build separable cross-covariance matrix in-place:
@@ -201,6 +255,30 @@ function _compute_gp_cache(K::AbstractMatrix{T}, Z::Vector{T}) where {T}
 end
 
 """
+    _refresh_gp_cache!(gp, K)
+
+Refresh a GP's cached factorization and derived quantities in-place. `K` must
+be the model-owned Cholesky factor buffer filled with the covariance matrix.
+"""
+function _refresh_gp_cache!(gp::AnyGP{T}, K::Matrix{T}) where {T}
+    _add_nugget_diagonal!(K, gp.g)
+    gp.chol = cholesky!(Symmetric(K))
+
+    fill!(gp.Ki, zero(T))
+    @inbounds for i in axes(gp.Ki, 1)
+        gp.Ki[i, i] = one(T)
+    end
+    ldiv!(gp.chol, gp.Ki)
+
+    copyto!(gp.KiZ, gp.Z)
+    ldiv!(gp.chol, gp.KiZ)
+    gp.phi = dot(gp.Z, gp.KiZ)
+    gp.ldetK = _compute_logdet_chol(gp.chol)
+    gp.tr_Ki = tr(gp.Ki)
+    return gp
+end
+
+"""
     _compute_lite_variance(k, Kik, phi, n, g)
 
 Compute diagonal (lite) variance for GP predictions.
@@ -255,8 +333,9 @@ function new_gp(X::Matrix{T}, Z::Vector{T}, d::Real, g::Real) where {T<:Real}
     # Build kernel using AbstractGPs adapter
     kernel = build_kernel_isotropic(d_T)
 
-    # Compute covariance matrix with nugget
-    K = kernelmatrix(kernel, RowVecs(X))
+    # Compute covariance matrix with nugget (custom kernel path, matching sep)
+    K = Matrix{T}(undef, n, n)
+    _kernelmatrix_iso_train!(K, X, d_T)
     _add_nugget_diagonal!(K, g_T)
 
     c = _compute_gp_cache(K, Z)
@@ -281,11 +360,13 @@ function pred_gp(gp::GP{T}, XX::Matrix{T}; lite::Bool=true) where {T}
     n = size(gp.X, 1)
     n_test = size(XX, 1)
 
-    # Cross-covariance using kernel
-    k = kernelmatrix(gp.kernel, RowVecs(gp.X), RowVecs(XX))
+    # Cross-covariance using specialized isotropic kernel
+    k = Matrix{T}(undef, n, n_test)
+    _kernelmatrix_iso_cross!(k, gp.X, XX, gp.d)
 
     # Mean prediction: mu = k' * Ki * Z
-    mean_pred = k' * gp.KiZ
+    mean_pred = Vector{T}(undef, n_test)
+    mul!(mean_pred, transpose(k), gp.KiZ)
 
     # Variance computation using Cholesky solve
     Kik = gp.chol \ k
@@ -300,7 +381,8 @@ function pred_gp(gp::GP{T}, XX::Matrix{T}; lite::Bool=true) where {T}
         scale = gp.phi / n
 
         # Compute K(XX, XX) + g*I (test-test covariance)
-        K_test = kernelmatrix(gp.kernel, RowVecs(XX))
+        K_test = Matrix{T}(undef, n_test, n_test)
+        _kernelmatrix_iso_train!(K_test, XX, gp.d)
         _add_nugget_diagonal!(K_test, gp.g)
 
         # Sigma = scale * (K_test - k' * Kik)
@@ -358,33 +440,35 @@ function dllik_gp(gp::GP{T}; dg::Bool=true, dd::Bool=true) where {T}
     if dd
         X = gp.X
         # Need kernel matrix without nugget for derivative
-        K_no_nugget = kernelmatrix(gp.kernel, RowVecs(X))
+        K_no_nugget = Matrix{T}(undef, n, n)
+        _kernelmatrix_iso_train!(K_no_nugget, X, gp.d)
         inv_d_sq = one(T) / (gp.d * gp.d)
         phi_factor = T(0.5) * (n / gp.phi)
 
-        # Vectorized gradient computation using BLAS operations
         # dK/dd[i,j] = K[i,j] * ||x_i - x_j||² / d²
         # tr_term = sum(Ki .* dK) = sum(Ki .* K .* D) / d²
         # quad_term = KiZ' * dK * KiZ = sum((KiZ * KiZ') .* K .* D) / d²
         #
         # Using identity: sum(W .* D) = 2 * (dot(row_norms², row_sums) - tr(X' * W * X))
-        # where row_sums = sum(W, dims=2)
+        # Avoid forming KiZ*KiZ' outer product: WK_quad[i,j] = KiZ[i]*KiZ[j]*K[i,j]
 
-        # Precompute weighted matrices
-        WK = Ki .* K_no_nugget                      # For trace term
-        WK_quad = (KiZ * KiZ') .* K_no_nugget       # For quadratic term
+        WK = Ki .* K_no_nugget
+        WK_quad = similar(K_no_nugget)
+        @inbounds for j in 1:n
+            zj = KiZ[j]
+            for i in 1:n
+                WK_quad[i, j] = KiZ[i] * zj * K_no_nugget[i, j]
+            end
+        end
 
-        # Row sums (exploiting symmetry)
         WK_row_sums = vec(sum(WK, dims=2))
         WK_quad_row_sums = vec(sum(WK_quad, dims=2))
+        row_norms_sq = vec(sum(abs2, X; dims=2))
 
-        # Squared row norms of X
-        row_norms_sq = vec(sum(X .^ 2, dims=2))
-
-        # sum(W .* D) = 2 * (dot(row_norms², row_sums) - sum(X .* (W * X)))
-        # where the second term equals tr(X' * W * X)
-        tr_term = 2 * (dot(row_norms_sq, WK_row_sums) - sum(X .* (WK * X))) * inv_d_sq
-        quad_term = 2 * (dot(row_norms_sq, WK_quad_row_sums) - sum(X .* (WK_quad * X))) * inv_d_sq
+        WX = WK * X
+        WX_quad = WK_quad * X
+        tr_term = 2 * (dot(row_norms_sq, WK_row_sums) - sum(X .* WX)) * inv_d_sq
+        quad_term = 2 * (dot(row_norms_sq, WK_quad_row_sums) - sum(X .* WX_quad)) * inv_d_sq
 
         dlld = -T(0.5) * tr_term + phi_factor * quad_term
     end
@@ -440,7 +524,8 @@ function d2llik_gp(gp::GP{T}; d2g::Bool=true, d2d::Bool=true) where {T}
         d = gp.d
 
         # Get kernel matrix without nugget
-        K_no_nugget = kernelmatrix(gp.kernel, RowVecs(X))
+        K_no_nugget = Matrix{T}(undef, n, n)
+        _kernelmatrix_iso_train!(K_no_nugget, X, d)
 
         # Compute squared distance matrix D²[i,j] = ||x_i - x_j||²
         # Uses SIMD-optimized computation for optimal performance
@@ -476,8 +561,30 @@ function d2llik_gp(gp::GP{T}; d2g::Bool=true, d2d::Bool=true) where {T}
     return (d2llg=d2llg, d2lld=d2lld)
 end
 
+# Scratch vectors for sequential GP extension in local designs.
+# O(n) buffers (k, l, v, v_scaled, inv_d) avoid small allocations in the hot
+# extend path. Factor/design matrices are allocated normally each step.
+mutable struct _ExtendGPWorkspace{T}
+    k::Vector{T}
+    l::Vector{T}
+    v::Vector{T}
+    v_scaled::Vector{T}
+    inv_d::Vector{T}
+    capacity::Int
+end
+
+function _ExtendGPWorkspace{T}(capacity::Int, m::Int=1) where {T}
+    capacity >= 1 || throw(ArgumentError("capacity must be >= 1"))
+    m >= 1 || throw(ArgumentError("m must be >= 1"))
+    return _ExtendGPWorkspace{T}(
+        Vector{T}(undef, capacity), Vector{T}(undef, capacity),
+        Vector{T}(undef, capacity), Vector{T}(undef, capacity),
+        Vector{T}(undef, max(capacity, m)),
+        capacity)
+end
+
 """
-    _extend_gp_core!(gp, k, x_new, z_new)
+    _extend_gp_core!(gp, k, x_new, z_new, [work])
 
 Shared incremental Cholesky update logic for extending a GP with a new observation.
 
@@ -485,12 +592,14 @@ Given the pre-computed kernel vector `k` between `x_new` and existing points,
 performs the O(n²) incremental Cholesky update, Ki block update, and all
 cached quantity updates (KiZ, phi, ldetK, tr_Ki).
 
-Called by both `extend_gp!` (isotropic) and `extend_gp_sep!` (separable) after
-they compute the kernel vector using their respective kernel parameterizations.
+When `work` is provided, O(n) scratch vectors are reused instead of allocating
+new ones on each extension.
 """
-function _extend_gp_core!(gp::AnyGP{T}, k::Vector{T}, x_new::AbstractVector{T}, z_new::T) where {T}
+function _extend_gp_core!(gp::AnyGP{T}, k::AbstractVector{T}, x_new::AbstractVector{T}, z_new::T,
+                          work::Union{Nothing,_ExtendGPWorkspace{T}}=nothing) where {T}
     n = size(gp.X, 1)
     m = size(gp.X, 2)
+    n1 = n + 1
 
     # κ = kernel(x_new, x_new) = 1 (self-covariance without nugget)
     κ = one(T)
@@ -498,7 +607,7 @@ function _extend_gp_core!(gp::AnyGP{T}, k::Vector{T}, x_new::AbstractVector{T}, 
     # Forward solve: l = L⁻¹ k using existing Cholesky
     # This is O(n²) via forward substitution
     L = gp.chol.L
-    l = Vector{T}(undef, n)
+    l = isnothing(work) ? Vector{T}(undef, n) : @view(work.l[1:n])
     ldiv!(l, L, k)
 
     # Compute λ = sqrt(κ + g - lᵀl)
@@ -513,18 +622,18 @@ function _extend_gp_core!(gp::AnyGP{T}, k::Vector{T}, x_new::AbstractVector{T}, 
     end
 
     # Build new Cholesky factor L_new = [L 0; lᵀ λ] without block concatenation
-    L_new = Matrix{T}(undef, n + 1, n + 1)
+    L_new = Matrix{T}(undef, n1, n1)
     @inbounds begin
         for j in 1:n
             for i in 1:n
                 L_new[i, j] = (i >= j) ? L[i, j] : zero(T)
             end
-            L_new[j, n + 1] = zero(T)
+            L_new[j, n1] = zero(T)
         end
         for j in 1:n
-            L_new[n + 1, j] = l[j]
+            L_new[n1, j] = l[j]
         end
-        L_new[n + 1, n + 1] = λ
+        L_new[n1, n1] = λ
     end
     gp.chol = Cholesky(L_new, 'L', 0)
 
@@ -534,7 +643,7 @@ function _extend_gp_core!(gp::AnyGP{T}, k::Vector{T}, x_new::AbstractVector{T}, 
     # Then:
     #   Ki_new = [Ki + v*vᵀ/s   -v/s  ]
     #            [   -vᵀ/s       1/s  ]
-    v = Vector{T}(undef, n)
+    v = isnothing(work) ? Vector{T}(undef, n) : @view(work.v[1:n])
     mul!(v, gp.Ki, k)
     s = λ_sq  # Already computed as κ + g - lᵀl (note: lᵀl = kᵀ Ki k when L = chol)
 
@@ -545,36 +654,57 @@ function _extend_gp_core!(gp::AnyGP{T}, k::Vector{T}, x_new::AbstractVector{T}, 
     inv_s = one(T) / s
 
     # Build Ki_new without block concatenation
-    v_scaled = v .* inv_s
-    Ki_new = Matrix{T}(undef, n + 1, n + 1)
+    v_scaled = isnothing(work) ? Vector{T}(undef, n) : @view(work.v_scaled[1:n])
+    @inbounds for i in 1:n
+        v_scaled[i] = v[i] * inv_s
+    end
+    Ki_new = Matrix{T}(undef, n1, n1)
     Ki_ul = @view Ki_new[1:n, 1:n]
     copyto!(Ki_ul, gp.Ki)
-    LinearAlgebra.BLAS.ger!(one(T), v, v_scaled, Ki_ul)
-    @inbounds for i in 1:n
-        Ki_new[i, n + 1] = -v_scaled[i]
-        Ki_new[n + 1, i] = -v_scaled[i]
+    # BLAS.ger! needs StridedVector; materialize views when needed
+    if v isa Vector{T} && v_scaled isa Vector{T}
+        LinearAlgebra.BLAS.ger!(one(T), v, v_scaled, Ki_ul)
+    else
+        @inbounds for j in 1:n
+            vj = v_scaled[j]
+            for i in 1:n
+                Ki_ul[i, j] += v[i] * vj
+            end
+        end
     end
-    Ki_new[n + 1, n + 1] = inv_s
+    @inbounds for i in 1:n
+        Ki_new[i, n1] = -v_scaled[i]
+        Ki_new[n1, i] = -v_scaled[i]
+    end
+    Ki_new[n1, n1] = inv_s
     gp.Ki = Ki_new
 
     # Update X by appending new row
-    X_new = Matrix{T}(undef, n + 1, m)
+    X_new = Matrix{T}(undef, n1, m)
     copyto!(@view(X_new[1:n, 1:m]), gp.X)
     @inbounds for j in 1:m
-        X_new[n + 1, j] = x_new[j]
+        X_new[n1, j] = x_new[j]
     end
     gp.X = X_new
 
     # Update Z by appending new value
-    Z_new = Vector{T}(undef, n + 1)
-    copyto!(Z_new, gp.Z)
-    Z_new[n + 1] = z_new
+    Z_new = Vector{T}(undef, n1)
+    copyto!(@view(Z_new[1:n]), gp.Z)
+    Z_new[n1] = z_new
     gp.Z = Z_new
 
     # Update KiZ incrementally using block structure
-    vᵀZ = dot(v, @view gp.Z[1:n])
-    gp.KiZ .+= v .* ((vᵀZ - z_new) * inv_s)
-    push!(gp.KiZ, (z_new - vᵀZ) * inv_s)
+    vᵀZ = zero(T)
+    @inbounds for i in 1:n
+        vᵀZ += v[i] * Z_new[i]
+    end
+    scale = (vᵀZ - z_new) * inv_s
+    KiZ_new = Vector{T}(undef, n1)
+    @inbounds for i in 1:n
+        KiZ_new[i] = gp.KiZ[i] + v[i] * scale
+    end
+    KiZ_new[n1] = (z_new - vᵀZ) * inv_s
+    gp.KiZ = KiZ_new
 
     # Update phi = Z_new' * Ki_new * Z_new
     gp.phi = dot(gp.Z, gp.KiZ)
@@ -627,6 +757,11 @@ Where:
 - `gp`: The modified GP (for convenience, same object as input)
 """
 function extend_gp!(gp::GP{T}, x_new::AbstractVector{T}, z_new::T) where {T}
+    return _extend_gp!(gp, x_new, z_new, nothing)
+end
+
+function _extend_gp!(gp::GP{T}, x_new::AbstractVector{T}, z_new::T,
+                     work::Union{Nothing,_ExtendGPWorkspace{T}}) where {T}
     n = size(gp.X, 1)
     m = size(gp.X, 2)
 
@@ -635,7 +770,7 @@ function extend_gp!(gp::GP{T}, x_new::AbstractVector{T}, z_new::T) where {T}
     # Compute kernel values between new point and existing points
     # k[i] = kernel(X[i,:], x_new) = exp(-||X[i,:] - x_new||² / d)
     # where d is the laGP lengthscale parameter
-    k = Vector{T}(undef, n)
+    k = isnothing(work) ? Vector{T}(undef, n) : @view(work.k[1:n])
     inv_d = one(T) / gp.d
     @inbounds for i in 1:n
         dist_sq = zero(T)
@@ -646,7 +781,7 @@ function extend_gp!(gp::GP{T}, x_new::AbstractVector{T}, z_new::T) where {T}
         k[i] = exp(-dist_sq * inv_d)
     end
 
-    return _extend_gp_core!(gp, k, x_new, z_new)
+    return _extend_gp_core!(gp, k, x_new, z_new, work)
 end
 
 """
@@ -675,17 +810,9 @@ function update_gp!(gp::GP{T}; d::Union{Nothing,Real}=nothing,
     end
 
     if changed
-        # Recompute covariance matrix
-        K = kernelmatrix(gp.kernel, RowVecs(gp.X))
-        _add_nugget_diagonal!(K, gp.g)
-
-        c = _compute_gp_cache(K, gp.Z)
-        gp.chol = c.chol
-        gp.Ki .= c.Ki
-        gp.KiZ .= c.KiZ
-        gp.phi = c.phi
-        gp.ldetK = c.ldetK
-        gp.tr_Ki = c.tr_Ki
+        K = gp.chol.factors
+        _kernelmatrix_iso_train!(K, gp.X, gp.d)
+        _refresh_gp_cache!(gp, K)
     end
 
     return gp
@@ -754,7 +881,8 @@ function pred_gp_sep(gp::GPsep{T}, XX::Matrix{T}; lite::Bool=true) where {T}
     _kernelmatrix_sep_cross!(k, gp.X, XX, gp.d)
 
     # Mean prediction: mu = k' * Ki * Z
-    mean_pred = k' * gp.KiZ
+    mean_pred = Vector{T}(undef, n_test)
+    mul!(mean_pred, transpose(k), gp.KiZ)
 
     # Variance computation using Cholesky solve
     Kik = gp.chol \ k
@@ -838,23 +966,36 @@ function dllik_gp_sep(gp::GPsep{T}; dg::Bool=true, dd::Bool=true) where {T}
         # where D_k[i,j] = (X[i,k] - X[j,k])² and row_sums = sum(W, dims=2)
 
         # Precompute weighted matrices (done once, not per dimension)
-        WK = Ki .* K_no_nugget                      # For trace term
-        WK_quad = (KiZ * KiZ') .* K_no_nugget       # For quadratic term
+        # Avoid KiZ*KiZ' outer product: WK_quad[i,j] = KiZ[i]*KiZ[j]*K[i,j]
+        WK = Ki .* K_no_nugget
+        WK_quad = similar(K_no_nugget)
+        @inbounds for j in 1:n
+            zj = KiZ[j]
+            for i in 1:n
+                WK_quad[i, j] = KiZ[i] * zj * K_no_nugget[i, j]
+            end
+        end
 
         # Row sums (exploiting symmetry of WK and WK_quad)
         WK_row_sums = vec(sum(WK, dims=2))
         WK_quad_row_sums = vec(sum(WK_quad, dims=2))
 
+        # Scratch for matvecs reused across dimensions
+        WK_x_k = Vector{T}(undef, n)
+        WK_quad_x_k = Vector{T}(undef, n)
+        x_k_sq = Vector{T}(undef, n)
+
         # Per-dimension gradient using vectorized operations
         for k in 1:m
             inv_dk_sq = one(T) / (gp.d[k] * gp.d[k])
             x_k = @view X[:, k]
-            x_k_sq = x_k .^ 2
+            @inbounds @turbo for i in 1:n
+                x_k_sq[i] = x_k[i] * x_k[i]
+            end
 
             # sum(W .* D_k) = 2 * (dot(x_k², row_sums) - x_k' * W * x_k)
-            # The dot(x_k, W * x_k) term is equivalent to x_k' * W * x_k
-            WK_x_k = WK * x_k
-            WK_quad_x_k = WK_quad * x_k
+            mul!(WK_x_k, WK, x_k)
+            mul!(WK_quad_x_k, WK_quad, x_k)
 
             tr_term = 2 * (dot(x_k_sq, WK_row_sums) - dot(x_k, WK_x_k)) * inv_dk_sq
             quad_term = 2 * (dot(x_k_sq, WK_quad_row_sums) - dot(x_k, WK_quad_x_k)) * inv_dk_sq
@@ -932,19 +1073,9 @@ function update_gp_sep!(gp::GPsep{T}; d::Union{Nothing,Vector{<:Real}}=nothing,
     end
 
     if changed
-        # Recompute covariance matrix
-        n = size(gp.X, 1)
-        K = Matrix{T}(undef, n, n)
+        K = gp.chol.factors
         _kernelmatrix_sep_train!(K, gp.X, gp.d)
-        _add_nugget_diagonal!(K, gp.g)
-
-        c = _compute_gp_cache(K, gp.Z)
-        gp.chol = c.chol
-        gp.Ki .= c.Ki
-        gp.KiZ .= c.KiZ
-        gp.phi = c.phi
-        gp.ldetK = c.ldetK
-        gp.tr_Ki = c.tr_Ki
+        _refresh_gp_cache!(gp, K)
     end
 
     return gp
@@ -985,6 +1116,11 @@ Where:
 - `gp`: The modified GP (for convenience, same object as input)
 """
 function extend_gp_sep!(gp::GPsep{T}, x_new::AbstractVector{T}, z_new::T) where {T}
+    return _extend_gp_sep!(gp, x_new, z_new, nothing)
+end
+
+function _extend_gp_sep!(gp::GPsep{T}, x_new::AbstractVector{T}, z_new::T,
+                         work::Union{Nothing,_ExtendGPWorkspace{T}}) where {T}
     n = size(gp.X, 1)
     m = size(gp.X, 2)
 
@@ -992,8 +1128,8 @@ function extend_gp_sep!(gp::GPsep{T}, x_new::AbstractVector{T}, z_new::T) where 
 
     # Compute kernel values between new point and existing points
     # Separable kernel: k[i] = exp(-sum((X[i,j] - x_new[j])^2 / d[j] for j in 1:m))
-    k = Vector{T}(undef, n)
-    inv_d = similar(gp.d)
+    k = isnothing(work) ? Vector{T}(undef, n) : @view(work.k[1:n])
+    inv_d = isnothing(work) ? similar(gp.d) : @view(work.inv_d[1:m])
     @inbounds @turbo for j in 1:m
         inv_d[j] = one(T) / gp.d[j]
     end
@@ -1006,5 +1142,5 @@ function extend_gp_sep!(gp::GPsep{T}, x_new::AbstractVector{T}, z_new::T) where 
         k[i] = exp(-weighted_dist_sq)
     end
 
-    return _extend_gp_core!(gp, k, x_new, z_new)
+    return _extend_gp_core!(gp, k, x_new, z_new, work)
 end

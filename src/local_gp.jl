@@ -35,6 +35,76 @@ end
 end
 
 """
+    _grow_local_design!(gp, local_indices, sorted_indices, start, endpt, close_eff,
+                        X, Z, Xref_mat, method, growth_work)
+
+Grow a local GP from `start` to `endpt` neighbors using `:nn`, `:alc`, or `:mspe`.
+
+Shared by isotropic and separable `lagp` / `agp` entry points so select→extend→
+cache-update stays consistent. Mutates `gp` and `local_indices` in place.
+
+For `:alc`/`:mspe`, uses sequential kernel state (`ALCSeqState`) with
+`score → take! → extend → append_design!` ordering.
+"""
+function _grow_local_design!(gp::AnyGP{T}, local_indices::Vector{Int},
+                             sorted_indices::AbstractVector{<:Integer},
+                             start::Int, endpt::Int, close_eff::Int,
+                             X::Matrix{T}, Z::Vector{T},
+                             Xref_mat::Matrix{T}, method::Symbol,
+                             growth_work::_ExtendGPWorkspace{T}) where {T}
+    m = size(X, 2)
+
+    if method == :nn
+        for pos in (start + 1):endpt
+            best_global_idx = sorted_indices[pos]
+            push!(local_indices, best_global_idx)
+            x_new = @view X[best_global_idx, :]
+            z_new = Z[best_global_idx]
+            _extend_local!(gp, x_new, z_new, growth_work)
+        end
+        return gp
+    end
+
+    # Active learning (:alc or :mspe) with incremental candidate kernels
+    cand_pool = collect(@view sorted_indices[(start + 1):close_eff])
+    n_pool = length(cand_pool)
+    acq_buf = Vector{T}(undef, n_pool)
+
+    seq = ALCSeqState{T}(endpt, n_pool, m)
+    _alc_seq_init!(seq, gp, X, cand_pool, Xref_mat)
+    x_new = Vector{T}(undef, m)
+
+    while length(local_indices) < endpt && seq.ncand > 0
+        ncand = seq.ncand
+        if method == :alc
+            _alc_seq_score!(acq_buf, seq, gp)
+            best_local_idx = argmax(@view acq_buf[1:ncand])
+        else  # :mspe (isotropic only at call sites)
+            _mspe_seq_score!(acq_buf, seq, gp, Xref_mat)
+            best_local_idx = argmin(@view acq_buf[1:ncand])
+        end
+
+        best_global_idx = _alc_seq_take!(seq, cand_pool, best_local_idx, x_new)
+        push!(local_indices, best_global_idx)
+        z_new = Z[best_global_idx]
+
+        _extend_local!(gp, x_new, z_new, growth_work)
+        _alc_seq_append_design!(seq, x_new, gp.d)
+    end
+    return gp
+end
+
+@inline function _extend_local!(gp::GP{T}, x_new::AbstractVector{T}, z_new::T,
+                                work::_ExtendGPWorkspace{T}) where {T}
+    return _extend_gp!(gp, x_new, z_new, work)
+end
+
+@inline function _extend_local!(gp::GPsep{T}, x_new::AbstractVector{T}, z_new::T,
+                                work::_ExtendGPWorkspace{T}) where {T}
+    return _extend_gp_sep!(gp, x_new, z_new, work)
+end
+
+"""
     lagp(Xref, start, endpt, X, Z; d, g, method=:alc, close=1000, verb=0)
 
 Local Approximate GP prediction at a single reference point.
@@ -84,6 +154,9 @@ function lagp(Xref::Vector{T}, start::Int, endpt::Int, X::Matrix{T}, Z::Vector{T
 
     # Create local GP
     gp = new_gp(X_local, Z_local, T(d), T(g))
+    growth_work = _ExtendGPWorkspace{T}(endpt, m)
+    local_indices = collect(local_indices)
+    sizehint!(local_indices, endpt)
 
     # Reference point as matrix (avoid reshaped views in hot loops)
     Xref_mat = Matrix{T}(undef, 1, m)
@@ -91,49 +164,8 @@ function lagp(Xref::Vector{T}, start::Int, endpt::Int, X::Matrix{T}, Z::Vector{T
         Xref_mat[1, j] = Xref[j]
     end
 
-    if method == :nn
-        # Pure nearest-neighbor expansion (distance order)
-        for pos in (start + 1):endpt
-            best_global_idx = sorted_indices[pos]
-            push!(local_indices, best_global_idx)
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp!(gp, x_new, z_new)
-        end
-    else
-        # Candidate pool (distance-ordered)
-        cand_pool = collect(@view sorted_indices[(start + 1):close_eff])
-        n_pool = length(cand_pool)
-        acq_buf = Vector{T}(undef, n_pool)
-
-        alc_work = ALCWorkspace{T}()
-
-        # Sequential design selection using incremental Cholesky updates
-        ncand = n_pool
-        while length(local_indices) < endpt && ncand > 0
-            cand_view = @view cand_pool[1:ncand]
-
-            if method == :alc
-                _alc_gp_idx!(acq_buf, gp, X, cand_view, Xref_mat, alc_work)
-                best_local_idx = argmax(@view acq_buf[1:ncand])
-            else  # method == :mspe
-                _mspe_gp_idx!(acq_buf, gp, X, cand_view, Xref_mat, alc_work)
-                best_local_idx = argmin(@view acq_buf[1:ncand])
-            end
-
-            best_global_idx = cand_pool[best_local_idx]
-            push!(local_indices, best_global_idx)
-            if best_local_idx != ncand
-                cand_pool[best_local_idx] = cand_pool[ncand]
-            end
-            ncand -= 1
-
-            # Extend GP with new point using O(n²) incremental Cholesky update
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp!(gp, x_new, z_new)
-        end
-    end
+    _grow_local_design!(gp, local_indices, sorted_indices, start, endpt, close_eff,
+                        X, Z, Xref_mat, method, growth_work)
 
     # Make final prediction
     pred = pred_gp(gp, Xref_mat; lite=true)
@@ -273,6 +305,9 @@ function _agp_single(X::Matrix{T}, Z::Vector{T}, Xref::AbstractVector{T},
 
     # Create local GP
     gp = new_gp(X_local, Z_local, d_start, g_start)
+    growth_work = _ExtendGPWorkspace{T}(endpt, m)
+    local_indices = collect(local_indices)
+    sizehint!(local_indices, endpt)
 
     # Reference point as matrix (collect needed for SubArray views)
     Xref_mat = Matrix{T}(undef, 1, m)
@@ -280,49 +315,8 @@ function _agp_single(X::Matrix{T}, Z::Vector{T}, Xref::AbstractVector{T},
         Xref_mat[1, j] = Xref[j]
     end
 
-    if method == :nn
-        # Pure nearest-neighbor expansion (distance order)
-        for pos in (start + 1):endpt
-            best_global_idx = sorted_indices[pos]
-            push!(local_indices, best_global_idx)
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp!(gp, x_new, z_new)
-        end
-    else
-        # Candidate pool (distance-ordered)
-        cand_pool = collect(@view sorted_indices[(start + 1):close_eff])
-        n_pool = length(cand_pool)
-        acq_buf = Vector{T}(undef, n_pool)
-
-        alc_work = ALCWorkspace{T}()
-
-        # Sequential design selection using incremental Cholesky updates
-        ncand = n_pool
-        while length(local_indices) < endpt && ncand > 0
-            cand_view = @view cand_pool[1:ncand]
-
-            if method == :alc
-                _alc_gp_idx!(acq_buf, gp, X, cand_view, Xref_mat, alc_work)
-                best_local_idx = argmax(@view acq_buf[1:ncand])
-            else
-                _mspe_gp_idx!(acq_buf, gp, X, cand_view, Xref_mat, alc_work)
-                best_local_idx = argmin(@view acq_buf[1:ncand])
-            end
-
-            best_global_idx = cand_pool[best_local_idx]
-            push!(local_indices, best_global_idx)
-            if best_local_idx != ncand
-                cand_pool[best_local_idx] = cand_pool[ncand]
-            end
-            ncand -= 1
-
-            # Extend GP with new point using O(n²) incremental Cholesky update
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp!(gp, x_new, z_new)
-        end
-    end
+    _grow_local_design!(gp, local_indices, sorted_indices, start, endpt, close_eff,
+                        X, Z, Xref_mat, method, growth_work)
 
     # Perform MLE if requested
     final_d = gp.d
@@ -404,6 +398,9 @@ function lagp_sep(Xref::Vector{T}, start::Int, endpt::Int, X::Matrix{T}, Z::Vect
 
     # Create local separable GP
     gp = new_gp_sep(X_local, Z_local, d_vec, T(g))
+    growth_work = _ExtendGPWorkspace{T}(endpt, m)
+    local_indices = collect(local_indices)
+    sizehint!(local_indices, endpt)
 
     # Reference point as matrix
     Xref_mat = Matrix{T}(undef, 1, m)
@@ -411,44 +408,8 @@ function lagp_sep(Xref::Vector{T}, start::Int, endpt::Int, X::Matrix{T}, Z::Vect
         Xref_mat[1, j] = Xref[j]
     end
 
-    if method == :nn
-        # Pure nearest-neighbor expansion (distance order)
-        for pos in (start + 1):endpt
-            best_global_idx = sorted_indices[pos]
-            push!(local_indices, best_global_idx)
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp_sep!(gp, x_new, z_new)
-        end
-    else
-        # ALC-based selection
-        cand_pool = collect(@view sorted_indices[(start + 1):close_eff])
-        n_pool = length(cand_pool)
-        acq_buf = Vector{T}(undef, n_pool)
-
-        alc_work = ALCWorkspace{T}()
-
-        ncand = n_pool
-        while length(local_indices) < endpt && ncand > 0
-            cand_view = @view cand_pool[1:ncand]
-
-            # Use separable ALC
-            _alc_gp_idx!(acq_buf, gp, X, cand_view, Xref_mat, alc_work)
-            best_local_idx = argmax(@view acq_buf[1:ncand])
-
-            best_global_idx = cand_pool[best_local_idx]
-            push!(local_indices, best_global_idx)
-            if best_local_idx != ncand
-                cand_pool[best_local_idx] = cand_pool[ncand]
-            end
-            ncand -= 1
-
-            # Extend GP with new point
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp_sep!(gp, x_new, z_new)
-        end
-    end
+    _grow_local_design!(gp, local_indices, sorted_indices, start, endpt, close_eff,
+                        X, Z, Xref_mat, method, growth_work)
 
     # Make final prediction
     pred = pred_gp_sep(gp, Xref_mat; lite=true)
@@ -609,6 +570,9 @@ function _agp_single_sep(X::Matrix{T}, Z::Vector{T}, Xref::AbstractVector{T},
 
     # Create local separable GP
     gp = new_gp_sep(X_local, Z_local, d_start, g_start)
+    growth_work = _ExtendGPWorkspace{T}(endpt, m)
+    local_indices = collect(local_indices)
+    sizehint!(local_indices, endpt)
 
     # Reference point as matrix
     Xref_mat = Matrix{T}(undef, 1, m)
@@ -616,44 +580,8 @@ function _agp_single_sep(X::Matrix{T}, Z::Vector{T}, Xref::AbstractVector{T},
         Xref_mat[1, j] = Xref[j]
     end
 
-    if method == :nn
-        # Pure nearest-neighbor expansion
-        for pos in (start + 1):endpt
-            best_global_idx = sorted_indices[pos]
-            push!(local_indices, best_global_idx)
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp_sep!(gp, x_new, z_new)
-        end
-    else
-        # ALC-based selection
-        cand_pool = collect(@view sorted_indices[(start + 1):close_eff])
-        n_pool = length(cand_pool)
-        acq_buf = Vector{T}(undef, n_pool)
-
-        alc_work = ALCWorkspace{T}()
-
-        ncand = n_pool
-        while length(local_indices) < endpt && ncand > 0
-            cand_view = @view cand_pool[1:ncand]
-
-            # Use separable ALC
-            _alc_gp_idx!(acq_buf, gp, X, cand_view, Xref_mat, alc_work)
-            best_local_idx = argmax(@view acq_buf[1:ncand])
-
-            best_global_idx = cand_pool[best_local_idx]
-            push!(local_indices, best_global_idx)
-            if best_local_idx != ncand
-                cand_pool[best_local_idx] = cand_pool[ncand]
-            end
-            ncand -= 1
-
-            # Extend GP with new point
-            x_new = @view X[best_global_idx, :]
-            z_new = Z[best_global_idx]
-            extend_gp_sep!(gp, x_new, z_new)
-        end
-    end
+    _grow_local_design!(gp, local_indices, sorted_indices, start, endpt, close_eff,
+                        X, Z, Xref_mat, method, growth_work)
 
     # Perform MLE if requested
     final_d = copy(gp.d)
