@@ -1,0 +1,100 @@
+/// laGP's C algorithm for an ALC design, operation for operation: the reference that `Search.alc`
+/// is tested against, and the like-for-like side of the benchmark against C.
+///
+/// After `laGP.c` and `gp.c`, Copyright (C) 2013, The University of Chicago, by Robert B. Gramacy (LGPL 2.1 or later).
+namespace lagp.reference
+
+/// What `laGP()` in `laGP.c` allocates for one design.
+pub struct Scratch {
+    /// The design's coordinates, `m` runs of `end`, and `K^-1`, `end` rows of `end`.
+    priv x: Vec<f64>
+    priv ki: Vec<f64>
+    /// The candidates' coordinates, `close` rows of `m`, and which points they are.
+    priv cand: Vec<f64>
+    priv cand_id: Vec<u64>
+    /// The correlations of the design with the location and with one candidate.
+    priv k: Vec<f64>
+    priv kx: Vec<f64>
+    /// `-K^-1 kx / mui`.
+    priv g: Vec<f64>
+}
+
+pub fn Scratch.new(m: u64, end: u64, close: u64) -> Scratch {
+    Scratch {
+        x: Vec.filled(m * end, 0.0), ki: Vec.filled(end * end, 0.0),
+        cand: Vec.filled(close * m, 0.0), cand_id: Vec.filled(close, 0),
+        k: Vec.filled(end, 0.0), kx: Vec.filled(end, 0.0), g: Vec.filled(end, 0.0),
+    }
+}
+
+/// Correlates the first `n` design points with the point `p`, into `out`: `covar` in C.
+priv fn covar(x: [f64], end: u64, n: u64, p: [f64], d: f64, mut out: [f64]) {
+    std.slice.fill(mut out[0..n], 0.0)
+    for k in 0..p.len() { lagp.simd.add_sq_diff(x[k * end..k * end + n], p[k], mut out[0..n]) }
+    lagp.simd.correlate(mut out[0..n], d)
+}
+
+/// Sets `s.kx` and `s.g` for the point `p` and answers its variance: `calc_g_mui_kxy` in C.
+priv fn Scratch.solve(mut s: Scratch, p: [f64], n: u64, end: u64, d: f64, nugget: f64) -> f64 {
+    covar(s.x, end, n, p, d, mut s.kx)
+    lagp.linalg.mul_vec(s.ki, end, s.kx[0..n], mut s.g[0..n])
+    let mui = 1.0 + nugget - lagp.simd.dot(s.kx[0..n], s.g[0..n])
+    for i in 0..n { s.g[i] *= -1.0 / mui }
+    mui
+}
+
+/// Adds the point `p` as design point `n`, by the partitioned inverse: `updateGP` in C.
+priv fn Scratch.update(mut s: Scratch, p: [f64], n: u64, end: u64, d: f64, nugget: f64) {
+    let mui = s.solve(p, n, end, d, nugget)
+    for i in 0..n {
+        lagp.simd.axpy(mui * s.g[i], s.g[0..n], mut s.ki[i * end..i * end + n])
+        s.ki[i * end + n] = s.g[i]
+        s.ki[n * end + i] = s.g[i]
+    }
+    s.ki[n * end + n] = 1.0 / mui
+    for k in 0..p.len() { s.x[k * end + n] = p[k] }
+}
+
+/// The design `Search.alc` chooses, left in `search.ids`, by rebuilding every candidate's ALC at every step.
+pub fn alc(mut s: Scratch, mut search: lagp.Search, data: lagp.Data, x: [f64], start: u64, end: u64, close: u64, d: f64, nugget: f64) {
+    let m = data.m
+    search.ids.clear()
+    let p = Vec.filled<f64>(m, 0.0)
+    for c in 0..close {
+        let id = search.near[c].id
+        for k in 0..m { p[k] = data.column(k)[id] }
+        if c < start {
+            s.update(p, c, end, d, nugget)
+            search.ids.push(id)
+        } else {
+            std.slice.copy_from(mut s.cand[(c - start) * m..(c - start + 1) * m], p)
+            s.cand_id[c - start] = id
+        }
+    }
+    let left = close - start
+    for n in start..end {
+        covar(s.x, end, n, x, d, mut s.k)
+        let best: u64 = 0
+        let top = std.f64.NEG_INFINITY
+        for c in 0..left {
+            std.slice.copy_from(mut p, s.cand[c * m..(c + 1) * m])
+            let mui = s.solve(p, n, end, d, nugget)
+            if mui <= lagp.TOL { continue }
+            let kxy: f64 = 0.0
+            for k in 0..m { kxy += (p[k] - x[k]) * (p[k] - x[k]) }
+            kxy = std.f64.exp(-kxy / d)
+            let kg = lagp.simd.dot(s.k[0..n], s.g[0..n])
+            let alc = kg * kg * mui + 2.0 * kg * kxy + kxy * kxy / mui
+            if alc > top {
+                top = alc
+                best = c
+            }
+        }
+        std.slice.copy_from(mut p, s.cand[best * m..(best + 1) * m])
+        s.update(p, n, end, d, nugget)
+        search.ids.push(s.cand_id[best])
+        left -= 1
+        for k in 0..m { s.cand[best * m + k] = s.cand[left * m + k] }
+        s.cand_id[best] = s.cand_id[left]
+    }
+}

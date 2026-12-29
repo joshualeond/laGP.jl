@@ -1,0 +1,264 @@
+namespace lagp
+
+/// `sqrt(f64.EPSILON)`, the tolerance laGP's C code calls `SDEPS`.
+pub const TOL: f64 = 1.490_116_119_384_765_6e-8
+
+/// The most Newton steps [[LocalGp.maximize]] takes before it settles for where it is.
+priv const MAX_STEPS: u64 = 100
+
+/// A Gamma prior on the lengthscale: `darg()$ab` in R.
+@derive(Copy, std.Json)
+pub struct Gamma { pub shape: f64, pub rate: f64 }
+
+/// How each local fit gets its lengthscale `d`, in `exp(-|x - y|^2 / d)`.
+@derive(Copy, std.Json)
+pub enum Lengthscale {
+    Fixed(f64)
+    /// The posterior mode in `(min, max)`, searched from `start`, which also drives the design.
+    Estimate { start: f64, min: f64, max: f64, prior: Gamma }
+}
+
+/// The lengthscale a design is chosen under.
+pub fn Lengthscale.initial(l: Lengthscale) -> f64 {
+    match l {
+        .Fixed(d) => d,
+        .Estimate { start, .. } => start,
+    }
+}
+
+/// The Student-t prediction at one location; `var` is its variance, as `aGP()$var` is.
+@derive(Copy)
+pub struct Prediction {
+    pub mean: f64
+    pub var: f64
+    /// The log likelihood of the local fit, up to a constant.
+    pub llik: f64
+    /// The lengthscale of the local fit, and how many steps finding it took.
+    pub d: f64
+    pub steps: u64
+}
+
+/// A GP over `n` points that keeps its buffers from one local design to the next.
+/// It caches squared distances, so trying another lengthscale never goes back to the coordinates.
+pub struct LocalGp {
+    priv n: u64
+    priv nugget: f64
+    priv d: f64 = 0.0
+    priv log_det: f64 = 0.0
+    /// `z' K^-1 z`.
+    priv phi: f64 = 0.0
+    priv z: Vec<f64>
+    priv sq: Vec<f64>
+    priv k: Vec<f64>
+    /// `K^-1` and `K^-1 z`.
+    priv ki: Vec<f64>
+    priv ki_z: Vec<f64>
+    /// `dK/dd`, `d2K/dd2` and `dK/dd K^-1`.
+    priv dk: Vec<f64>
+    priv d2k: Vec<f64>
+    priv dk_ki: Vec<f64>
+    priv chol: Vec<f64>
+    priv scratch: Vec<f64>
+    priv row: Vec<f64>
+    priv coef: Vec<f64>
+}
+
+pub fn LocalGp.new(n: u64, nugget: f64) -> LocalGp {
+    let square = Vec.filled<f64>(n * n, 0.0)
+    let line = Vec.filled<f64>(n, 0.0)
+    LocalGp {
+        n, nugget,
+        z: line.clone(), ki_z: line.clone(), coef: line.clone(), row: line,
+        sq: square.clone(), k: square.clone(), ki: square.clone(), dk: square.clone(),
+        d2k: square.clone(), dk_ki: square.clone(), chol: square.clone(), scratch: square,
+    }
+}
+
+/// Takes the points `ids` of `data` as the design. Call [[LocalGp.fit]] next.
+pub fn LocalGp.load(mut gp: LocalGp, data: Data, ids: [u64]) requires ids.len() == gp.n {
+    let n = gp.n
+    for i in 0..n { gp.z[i] = data.z[ids[i]] }
+    std.slice.fill(mut gp.sq, 0.0)
+    for k in 0..data.m {
+        let col = data.column(k)
+        for i in 0..n { gp.row[i] = col[ids[i]] }
+        for i in 0..n {
+            lagp.simd.add_sq_diff(gp.row, gp.row[i], mut gp.sq[i * n..(i + 1) * n])
+        }
+    }
+}
+
+/// Refits under the lengthscale `d`.
+pub fn LocalGp.fit(mut gp: LocalGp, d: f64) fails { lagp.linalg.NotPositiveDefinite } {
+    let n = gp.n
+    gp.d = d
+    std.slice.copy_from(mut gp.k, gp.sq)
+    lagp.simd.correlate(mut gp.k, d)
+    std.slice.copy_from(mut gp.chol, gp.k)
+    for i in 0..n { gp.chol[i * n + i] = 1.0 + gp.nugget }
+    lagp.linalg.cholesky(mut gp.chol, n, mut gp.coef, mut gp.row)?
+    gp.log_det = lagp.linalg.log_det(gp.chol, n)
+    lagp.linalg.invert(gp.chol, n, mut gp.scratch, mut gp.coef, mut gp.row, mut gp.ki)
+    lagp.linalg.mul_vec(gp.ki, n, gp.z, mut gp.ki_z)
+    gp.phi = lagp.simd.dot(gp.z, gp.ki_z)
+}
+
+/// The log likelihood with the scale integrated out, up to a constant.
+pub fn LocalGp.llik(gp: LocalGp) -> f64 {
+    -0.5 * (gp.n.to_f64() * std.f64.ln(0.5 * gp.phi) + gp.log_det)
+}
+
+/// [[LocalGp.llik]] plus the log prior density of `d`, without the constant that never moves the mode.
+pub fn LocalGp.log_posterior(gp: LocalGp, prior: Gamma) -> f64 {
+    gp.llik() + (prior.shape - 1.0) * std.f64.ln(gp.d) - prior.rate * gp.d
+}
+
+/// The first and second derivatives of [[LocalGp.log_posterior]] in `d`.
+///
+/// `dllikGP` in C builds `dK Ki dK` with two matrix products. The traces need only `A = dK Ki`,
+/// since `tr(Ki dK Ki dK) = tr(A A)`, and the quadratic form only `w = dK Ki z`.
+pub fn LocalGp.slope(mut gp: LocalGp, prior: Gamma) -> (f64, f64) {
+    let (n, d) = (gp.n, gp.d)
+    let d_sq = d * d
+    for i in 0..n * n {
+        gp.dk[i] = gp.sq[i] * gp.k[i] / d_sq
+        gp.d2k[i] = gp.dk[i] * (gp.sq[i] - 2.0 * d) / d_sq
+    }
+    lagp.simd.mul_symmetric(gp.dk, gp.ki, n, mut gp.dk_ki)
+    let half_n = 0.5 * n.to_f64()
+
+    lagp.linalg.mul_vec(gp.dk, n, gp.ki_z, mut gp.row)
+    let ratio = lagp.simd.dot(gp.ki_z, gp.row) / gp.phi
+    let first = (prior.shape - 1.0) / d - prior.rate - 0.5 * lagp.simd.dot(gp.ki, gp.dk) + half_n * ratio
+
+    let curve = quad(gp.ki, gp.row) * 2.0 - quad(gp.d2k, gp.ki_z)
+    let trace = lagp.simd.dot(gp.ki, gp.d2k) - lagp.linalg.trace_of_square(gp.dk_ki, n)
+    let second = -(prior.shape - 1.0) / d_sq - 0.5 * trace - half_n * curve / gp.phi + half_n * ratio * ratio
+    (first, second)
+}
+
+/// `x' a x`.
+priv fn quad(a: [f64], x: [f64]) -> f64 {
+    let n = x.len()
+    let sum = 0.0
+    for i in 0..n { sum += x[i] * lagp.simd.dot(a[i * n..(i + 1) * n], x) }
+    sum
+}
+
+/// Moves `d` to the posterior mode in `(min, max)` and answers how many steps that took.
+///
+/// This is `mleGP` in C, decision for decision: Newton steps halved until they land in range, and
+/// [[LocalGp.minimize]] whenever the curvature has the wrong sign, a step cannot stay in range, or
+/// the climb ends lower than it began.
+pub fn LocalGp.maximize(mut gp: LocalGp, min: f64, max: f64, prior: Gamma) -> u64 fails { lagp.linalg.NotPositiveDefinite } {
+    let floor = gp.log_posterior(prior) - TOL
+    let steps: u64 = 0
+    while steps < MAX_STEPS {
+        let (first, second) = gp.slope(prior)
+        if first.abs() < TOL {
+            if steps == 0 { return 0 }
+            break
+        }
+        steps += 1
+        if second > 0.0 { return steps + gp.minimize(min, max, prior)? }
+        let delta = first / second
+        let shrink = 1.0
+        let next = gp.d - delta
+        while (next <= min || next >= max) && shrink > TOL {
+            shrink /= 2.0
+            next = gp.d - shrink * delta
+        }
+        if next <= min || next >= max { return steps + gp.minimize(min, max, prior)? }
+        let moved = (next - gp.d).abs()
+        gp.fit(next)?
+        if moved < TOL { break }
+    }
+    if gp.log_posterior(prior) < floor { return steps + gp.minimize(min, max, prior)? }
+    steps
+}
+
+/// Brent's search for the mode in `(min, max)`, as R's `optimize` does it: golden sections, with a
+/// parabola through the best three points whenever that lands well inside the bracket.
+pub fn LocalGp.minimize(mut gp: LocalGp, min: f64, max: f64, prior: Gamma) -> u64 fails { lagp.linalg.NotPositiveDefinite } {
+    let golden = 0.381_966_011_250_105_1
+    let (a, b) = (min, max)
+    let x = a + golden * (b - a)
+    let (w, v) = (x, x)
+    let (step, last) = (0.0f64, 0.0f64)
+    gp.fit(x)?
+    let fx = -gp.log_posterior(prior)
+    let (fw, fv) = (fx, fx)
+    let calls: u64 = 1
+    loop {
+        let mid = 0.5 * (a + b)
+        let tol = TOL * x.abs() + TOL / 3.0
+        if (x - mid).abs() <= 2.0 * tol - 0.5 * (b - a) { break }
+
+        let (p, q, before) = (0.0f64, 0.0f64, 0.0f64)
+        if last.abs() > tol {
+            let r = (x - w) * (fx - fv)
+            q = (x - v) * (fx - fw)
+            p = (x - v) * q - (x - w) * r
+            q = 2.0 * (q - r)
+            if q > 0.0 { p = -p } else { q = -q }
+            before = last
+            last = step
+        }
+        if p.abs() >= (0.5 * q * before).abs() || p <= q * (a - x) || p >= q * (b - x) {
+            last = if x < mid { b - x } else { a - x }
+            step = golden * last
+        } else {
+            step = p / q
+            let u = x + step
+            if u - a < 2.0 * tol || b - u < 2.0 * tol { step = if x >= mid { -tol } else { tol } }
+        }
+
+        let u = if step.abs() >= tol { x + step } else if step > 0.0 { x + tol } else { x - tol }
+        gp.fit(u)?
+        calls += 1
+        let fu = -gp.log_posterior(prior)
+        if fu <= fx {
+            if u < x { b = x } else { a = x }
+            v = w
+            w = x
+            x = u
+            fv = fw
+            fw = fx
+            fx = fu
+        } else {
+            if u < x { a = u } else { b = u }
+            if fu <= fw || w == x {
+                v = w
+                w = u
+                fv = fw
+                fw = fu
+            } else if fu <= fv || v == x || v == w {
+                v = u
+                fv = fu
+            }
+        }
+    }
+    if gp.d != x { gp.fit(x)? }
+    calls
+}
+
+/// Predicts at `x`, given the design `ids` this GP was loaded with.
+pub fn LocalGp.predict(mut gp: LocalGp, data: Data, ids: [u64], x: [f64], steps: u64) -> Prediction requires ids.len() == gp.n {
+    let n = gp.n
+    std.slice.fill(mut gp.row, 0.0)
+    for j in 0..data.m {
+        let col = data.column(j)
+        for i in 0..n {
+            let t = col[ids[i]] - x[j]
+            gp.row[i] += t * t
+        }
+    }
+    lagp.simd.correlate(mut gp.row, gp.d)
+    let df = n.to_f64()
+    let scale = gp.phi / df * (1.0 + gp.nugget - quad(gp.ki, gp.row))
+    Prediction {
+        mean: lagp.simd.dot(gp.row, gp.ki_z),
+        var: scale * df / (df - 2.0),
+        llik: gp.llik(), d: gp.d, steps,
+    }
+}

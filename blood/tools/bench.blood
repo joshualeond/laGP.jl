@@ -1,0 +1,88 @@
+/// Times `lagp.predict` on a problem `tools/bench.R` wrote, and writes its answers back for R to check.
+///
+///     lagp-bench DIR METHOD REPS     METHOD is alc, alc-reference or nn; add -fixed to skip the MLE
+namespace lagp.tools.bench
+
+/// `DIR/problem.json`; `x.bin`, `z.bin` and `xx.bin` beside it hold little-endian `f64`s.
+@derive(Copy, std.Json)
+priv struct Problem {
+    m: u64
+    end: u64
+    close: u64
+    start_d: f64
+    min_d: f64
+    max_d: f64
+    shape: f64
+    rate: f64
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn method_of(name: str) -> lagp.Method fails { Usage } {
+    match name.replace("-fixed", "") {
+        "alc" => .Alc,
+        "alc-reference" => .AlcReference,
+        "nn" => .Nearest,
+        _ => fail Usage {},
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Usage, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    if args.len() != 3 { fail Usage {} }
+    let dir = args[0]
+    let name = args[1]
+    let reps = std.num.parse_u64(args[2])?
+    let p = std.json.decode<Problem>(std.sys.Fs.read_text(std.path.join(dir, "problem.json"))?)?
+    let data = lagp.Data.from_rows(lagp.read_f64s(std.path.join(dir, "x.bin"))?, p.m, lagp.read_f64s(std.path.join(dir, "z.bin"))?)?
+    let xx = lagp.read_f64s(std.path.join(dir, "xx.bin"))?
+    let opts = lagp.Options {
+        method: method_of(name)?, end: p.end, close: p.close,
+        lengthscale: if name.ends_with("-fixed") { .Fixed(p.start_d) } else {
+            .Estimate { start: p.start_d, min: p.min_d, max: p.max_d, prior: lagp.Gamma { shape: p.shape, rate: p.rate } }
+        },
+    }
+    // One line of milliseconds per repetition, for R to summarize.
+    for rep in 0..reps {
+        let began = std.perf.now_ns()
+        let all = lagp.predict(data, xx, opts)?
+        let ms = (std.perf.now_ns() - began).to_f64() / 1.0e6
+        std.sys.Stdio.write_out("$ms\n")?
+        if rep == 0 { lagp.write_f64s(std.path.join(dir, "out.bin"), lagp.cluster.flatten(all))? }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Usage {} => {
+                std.sys.Stdio.eprintln("usage: lagp-bench DIR alc|alc-reference|nn[-fixed] REPS")
+                2
+            }
+            lagp.BadDesign { start, end, close, n } => {
+                std.sys.Stdio.eprintln("bad design: need start $start < end $end < close $close <= n $n")
+                1
+            }
+            lagp.BadShape { want, got } => {
+                std.sys.Stdio.eprintln("bad shape: wanted $want coordinates, got $got")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write the problem: $path")
+                1
+            }
+            std.Malformed { .. } | std.Overflow { .. } | std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("the problem or REPS is malformed")
+                1
+            }
+        }
+    }
+}

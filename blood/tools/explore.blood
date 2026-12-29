@@ -1,0 +1,127 @@
+/// The Hubble map steering its own simulators while someone watches it.
+///
+///     explore DIR        DIR holds what `tools/satdrag.R prepare` wrote; writes DIR/explore.json
+///
+/// The simulators are pretend: each waits a while, then answers with the nearest of the 990,000 finished runs that
+/// nobody has had yet.
+namespace lagp.tools.explore
+
+priv const SEATS: u64 = 32
+priv const BUDGET: u64 = 2000
+
+/// What a watcher saw: milliseconds since the start, observations in the map, error in percent, and how long looking took.
+@derive(Copy, std.Json)
+priv struct Glance { ms: f64, n: u64, error: f64, wait_us: f64 }
+
+/// Replays the runs of `data`, each taking 50 to 250 ms. `worked` sums that, in ns.
+priv layer lagp.explore.Simulator.Replay(data: lagp.Data, used: std.sync.Mutex<Vec<bool>>, worked: std.sync.Atomic<u64>): lagp.explore.Simulator
+    needs { std.tasks.Tasks } {
+    fn run(at: [f64]) -> lagp.explore.Run {
+        let began = std.perf.now_ns()
+        let search = lagp.Search.new(data, 0, lagp.tools.race.NEARBY)
+        search.gather(data, at, lagp.tools.race.NEARBY)
+        let id = used.with { mut taken =>
+            let pick = search.near[0].id
+            for p in search.near { if !taken[p.id] { pick = p.id; break } }
+            taken[pick] = true
+            pick
+        }
+        // Cancelled means that nobody is waiting for the answer any more, so an early one does no harm.
+        let _ = try { std.tasks.sleep(std.time.millis(50 + (id * 7919 % 201).to_i64()))? }
+        let _ = worked.fetch_add(std.perf.now_ns() - began, .Relaxed)
+        lagp.explore.Run { x: [data.column(k)[id] for k in 0..data.m], z: data.z[id] }
+    }
+}
+
+/// Looks at the board some hundred times a second until `stop`, and notes what it says four times a second.
+priv fn watch(on: std.sync.Mutex<lagp.explore.View>, stop: std.sync.Atomic<bool>, truth: [f64], mean: f64, sd: f64) -> Vec<Glance>
+    needs { std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let out = Vec.new<Glance>()
+    let worst = 0.0
+    let looks: u64 = 0
+    loop {
+        let last = stop.load(.Acquire)
+        let from = std.perf.now_ns()
+        let view = lagp.explore.latest(on)
+        worst = std.f64.max(worst, (std.perf.now_ns() - from).to_f64() / 1.0e3)
+        if looks % 25 == 0 || last {
+            let (error, _) = lagp.tools.race.errors(view.said, truth, mean, sd)
+            out.push(Glance { ms: (from - began).to_f64() / 1.0e6, n: view.n, error, wait_us: worst })
+            worst = 0.0
+        }
+        if last { return out }
+        looks += 1
+        try { std.tasks.sleep(std.time.millis(10))? } catch { std.tasks.Cancelled {} => return out }
+    }
+}
+
+priv fn simulated(mut live: lagp.Live, on: std.sync.Mutex<lagp.explore.View>, all: lagp.Data, used: std.sync.Mutex<Vec<bool>>,
+    worked: std.sync.Atomic<u64>, zero: f64) needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.linalg.NotPositiveDefinite } {
+    provide { lagp.explore.Simulator.Replay(all, used, worked) } { lagp.explore.explore(mut live, on, SEATS, BUDGET, zero)? }
+}
+
+priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { lagp.tools.satdrag.Usage, std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = lagp.tools.satdrag.M
+    let (start, steer) = (lagp.tools.race.START, lagp.tools.race.STEER)
+    let s = lagp.tools.satdrag.prepare(dir)?
+    let zz = lagp.read_f64s(std.path.join(dir, "zz.bin"))?
+    if s.z.len() < start + BUDGET || zz.len() < steer { fail lagp.tools.satdrag.Usage {} }
+    let (mean, sd) = lagp.tools.satdrag.moments(s.z[0..start])
+    let z = [(v - mean) / sd for v in s.z]
+    let live = lagp.Live.new(lagp.Data.from_rows(s.x[0..start * m], m, z.slice(0, start))?, s.xx[0..steer * m], s.report.options("nn"))?
+    let used = Vec.filled<bool>(s.z.len(), false)
+    for i in 0..start { used[i] = true }
+    let all = lagp.Data.from_rows(s.x, m, z)?
+
+    let on = lagp.explore.board(live)
+    defer lagp.explore.close(move on)
+    let worked = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let taken = std.sync.Mutex.new(move used)
+    defer drop_flags(move taken)
+    let ns: u64 = 0
+    let glances = scope {
+        let watcher = fork { watch(on, stop, zz[0..steer], mean, sd) }
+        errdefer std.tasks.Task.cancel(move watcher)
+        let from = std.perf.now_ns()
+        simulated(mut live, on, all, taken, worked, -mean / sd)?
+        ns = std.perf.now_ns() - from
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move watcher)
+    }
+    for g in glances { std.sys.Stdio.write_out("${g.ms} ms: ${g.n} runs, ${g.error}%, longest look ${g.wait_us} us\n")? }
+    let busy = 100.0 * worked.load(.Relaxed).to_f64() / (ns * SEATS).to_f64()
+    std.sys.Stdio.write_out("$BUDGET runs in ${ns.to_f64() / 1.0e6} ms; the $SEATS simulators were busy $busy% of the time\n")?
+    std.sys.Fs.write_atomic(std.path.join(dir, "explore.json"), std.bytes.of_str(std.json.encode(glances)))?
+}
+
+priv fn drop_flags(move used: std.sync.Mutex<Vec<bool>>) { let _ = std.sync.Mutex.into_inner(move used) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: explore DIR")
+            return 2
+        }
+        try {
+            run(args[0])?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $path")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            lagp.tools.satdrag.Usage {} | lagp.BadShape { .. } | lagp.BadDesign { .. } => {
+                std.sys.Stdio.eprintln("the files in DIR do not fit together, or hold too few runs")
+                1
+            }
+        }
+    }
+}

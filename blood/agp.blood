@@ -1,0 +1,115 @@
+/// Local approximate Gaussian process regression, after Robert Gramacy's laGP package for R.
+namespace lagp
+
+/// How each location's design is chosen.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Method {
+    /// The nearest points.
+    Nearest
+    /// Greedy active learning (Cohn), each step conditioning every candidate on the last choice.
+    Alc
+    /// The same designs by the arithmetic of laGP's C code. Slower: for tests and benchmarks.
+    AlcReference
+}
+
+/// The settings of `aGP()` in R, with its defaults.
+@derive(std.Json)
+pub struct Options {
+    pub method: Method = .Alc
+    pub start: u64 = 6
+    pub end: u64 = 50
+    /// How many of the nearest points compete for a place in the design.
+    pub close: u64 = 1050
+    pub lengthscale: Lengthscale
+    pub nugget: f64 = 1.0e-4
+}
+
+/// The options ask for a design the data cannot supply; needs `0 < start < end < close <= n` and `end > 2`.
+@derive(Copy, Eq, Show)
+pub struct BadDesign { pub start: u64, pub end: u64, pub close: u64, pub n: u64 }
+
+/// Whether `n` points can supply the design these options ask for.
+fn Options.check(o: Options, n: u64) fails { BadDesign } {
+    let (start, end, close) = (o.start, o.end, o.close)
+    if start == 0 || start >= end || end <= 2 || end >= close || close > n { fail BadDesign { start, end, close, n } }
+}
+
+/// How many of the nearest points a design is chosen from.
+fn Options.pool(o: Options) -> u64 { if o.method == .Nearest { o.end } else { o.close } }
+
+/// Everything one worker needs to predict at one location after another without allocating.
+pub struct Local {
+    priv opts: Options
+    pub search: Search
+    priv gp: LocalGp
+    priv c: lagp.reference.Scratch
+}
+
+pub fn Local.new(data: Data, opts: Options) -> Local {
+    let direct = opts.method == .AlcReference
+    Local {
+        opts: opts.clone(),
+        search: Search.new(data, opts.end, opts.close),
+        gp: LocalGp.new(opts.end, opts.nugget),
+        c: if direct { lagp.reference.Scratch.new(data.m, opts.end, opts.close) } else { lagp.reference.Scratch.new(0, 0, 0) },
+    }
+}
+
+/// Predicts at `x` from its own small design, left in `l.search.ids`: `laGP()` in R.
+pub fn Local.predict(mut l: Local, data: Data, x: [f64]) -> Prediction fails { lagp.linalg.NotPositiveDefinite } {
+    l.search.gather(data, x, l.opts.pool())
+    l.conclude(data, x)?
+}
+
+/// Predicts at the point `id` of `data` from the others, as if it had never been seen.
+pub fn Local.predict_unseen(mut l: Local, data: Data, id: u64) -> Prediction fails { lagp.linalg.NotPositiveDefinite } {
+    let x = [data.column(k)[id] for k in 0..data.m]
+    let pool = l.opts.pool()
+    l.search.gather(data, x, pool + 1)
+    l.search.drop(id)
+    l.conclude(data, x)?
+}
+
+/// Predicts at `x` from the points `l.search` has gathered.
+fn Local.conclude(mut l: Local, data: Data, x: [f64]) -> Prediction fails { lagp.linalg.NotPositiveDefinite } {
+    let o = l.opts.clone()
+    let d = o.lengthscale.initial()
+    match o.method {
+        .Nearest => l.search.nearest(),
+        .Alc => l.search.alc(data, o.start, o.end, o.close, d, o.nugget),
+        .AlcReference => lagp.reference.alc(mut l.c, mut l.search, data, x, o.start, o.end, o.close, d, o.nugget),
+    }
+    l.gp.load(data, l.search.ids)
+    l.gp.fit(d)?
+    let steps = match o.lengthscale {
+        .Fixed(_) => 0,
+        .Estimate { min, max, prior, .. } => l.gp.maximize(min, max, prior)?,
+    }
+    l.gp.predict(data, l.search.ids, x, steps)
+}
+
+/// How many locations a worker takes at a time.
+priv const BATCH: u64 = 8
+
+/// Predicts at every location in `xx` (one after another, `data.m` coordinates each), in parallel: `aGP()` in R.
+pub fn predict(data: Data, xx: [f64], opts: Options) -> Vec<Prediction>
+    needs { std.tasks.Tasks } fails { BadShape, BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = data.m
+    if m == 0 || xx.len() % m != 0 { fail BadShape { want: m, got: xx.len() } }
+    opts.check(data.n)?
+
+    let nn = xx.len() / m
+    let out = Vec.filled<Result<Prediction, lagp.linalg.NotPositiveDefinite>>(nn, .Err(lagp.linalg.NotPositiveDefinite { pivot: 0 }))
+    // One chunk per worker-sized share keeps the buffers warm without tying a slow stretch to one thread.
+    let chunk = share(nn)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { at, mut slots =>
+        let local = Local.new(data, opts)
+        for i in 0..slots.len() {
+            let r = (at * chunk + i) * m
+            slots[i] = try local.predict(data, xx[r..r + m])
+        }
+    }
+    let all = Vec.with_capacity<Prediction>(nn)
+    for r in out { all.push(r?) }
+    all
+}

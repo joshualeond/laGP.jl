@@ -1,0 +1,208 @@
+namespace lagp
+
+/// How many bell curves make up the stretch of one input.
+priv const BELLS: u64 = 10
+/// The distance between bells, which is also their width, on an input that runs from 0 to 1. The outer two sit beyond its ends.
+priv const GAP: f64 = 1.0 / 7.0
+/// How far the log stretch is expected to move from one bell to the next, and away from an even one.
+priv const STEP_SD: f64 = 0.7
+priv const LEVEL_SD: f64 = 4.0
+/// Where the log nugget is expected, give or take.
+priv const NUGGET_AT: f64 = -8.0
+priv const NUGGET_SD: f64 = 3.0
+priv const MAX_WARP_STEPS: u64 = 100
+
+/// A map from each input to a warped one that spreads out the parts of its range where the surface changes fast.
+///
+/// The stretch, or slope, of each input is a positive sum of evenly spaced bell curves, so the warp always rises and is smooth to
+/// every order. Smoothness matters: a stretch that jumps puts kinks in the surface, and with much data they cost more than the
+/// warp gains. Beyond the range it was learned on the warp goes on as a straight line.
+pub struct Warp {
+    /// Where each input starts, and how far it runs.
+    priv low: Vec<f64>
+    priv width: Vec<f64>
+    /// The height of each bell, input by input.
+    priv heights: Vec<f64>
+}
+
+/// The normal distribution function.
+fn normal_below(t: f64) -> f64 {
+    if t < 0.0 { return 1.0 - normal_below(-t) }
+    if t > 8.0 { return 1.0 }
+    let (sum, term, i) = (t, t, 1.0f64)
+    while term > 1.0e-17 * sum {
+        i += 2.0
+        term *= t * t / i
+        sum += term
+    }
+    0.5 + sum * normal(t)
+}
+
+priv fn normal(t: f64) -> f64 { 0.398_942_280_401_432_7 * (-0.5 * t * t).exp() }
+
+priv fn center(q: u64) -> f64 { (q.to_f64() - 1.0) * GAP }
+
+/// What lies under each bell left of 0.
+priv fn left_of_zero() -> Vec<f64> { [normal_below(-center(q) / GAP) for q in 0..BELLS] }
+
+/// The area under bell `q` from 0 to `u`, its ends carried on level outside 0 to 1.
+priv fn area(q: u64, u: f64, left: [f64]) -> f64 {
+    let inside = std.f64.min(std.f64.max(u, 0.0), 1.0)
+    let at = (inside - center(q)) / GAP
+    GAP * (normal_below(at) - left[q]) + if u == inside { 0.0 } else { (u - inside) * normal(at) }
+}
+
+/// The warp of every row of `rows`.
+pub fn Warp.at(w: Warp, rows: [f64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let m = w.low.len()
+    let left = left_of_zero()
+    let out = Vec.filled<f64>(rows.len(), 0.0)
+    let chunk = share(rows.len() / m) * m
+    std.tasks.par_for_chunks_mut(mut out, chunk) { c, mut some =>
+        for i in 0..some.len() {
+            let k = i % m
+            let u = (rows[c * chunk + i] - w.low[k]) / w.width[k]
+            let sum = 0.0
+            for q in 0..BELLS { sum += w.heights[k * BELLS + q] * area(q, u, left) }
+            some[i] = sum
+        }
+    }
+    out
+}
+
+/// How much input `k` is stretched at `v`, inside the range the warp was learned on.
+pub fn Warp.stretch(w: Warp, k: u64, v: f64) -> f64 requires k < w.low.len() {
+    let u = (v - w.low[k]) / w.width[k]
+    let sum = 0.0
+    for q in 0..BELLS { sum += w.heights[k * BELLS + q] * normal((u - center(q)) / GAP) }
+    sum / w.width[k]
+}
+
+/// A warp being learned: a GP on warped inputs, whose parameters are the log heights of the bells and the log nugget.
+struct WarpFit {
+    m: u64
+    /// The areas under the bells at each row: row by row, input by input.
+    areas: Vec<f64>
+    /// The even log stretch each input starts from, and is drawn back to.
+    level: Vec<f64>
+    gp: GpSep
+}
+
+/// The rows as `at` warps them.
+priv fn WarpFit.warped(fit: WarpFit, at: [f64]) -> Vec<f64> {
+    let heights = [v.exp() for v in at]
+    let cells = fit.areas.len() / BELLS
+    let out = Vec.with_capacity<f64>(cells)
+    for c in 0..cells {
+        let k = c % fit.m
+        out.push(lagp.simd.dot(fit.areas[c * BELLS..(c + 1) * BELLS], heights[k * BELLS..(k + 1) * BELLS]))
+    }
+    out
+}
+
+/// Minus the log posterior at `at`, with its gradient in `slope`; infinite where the covariance cannot be factored.
+fn WarpFit.cost(mut fit: WarpFit, at: [f64], mut slope: [f64]) -> f64 needs { std.tasks.Tasks } {
+    let m = fit.m
+    let last = m * BELLS
+    let nugget = at[last].exp()
+    let rows = fit.warped(at)
+    let fits = try { fit.gp.place(rows, nugget)?; true } catch { lagp.linalg.NotPositiveDefinite { .. } => false }
+    if !fits { return std.f64.INFINITY }
+    std.slice.fill(mut slope, 0.0)
+    let (pulls, by_nugget) = fit.gp.pulls()
+    for c in 0..pulls.len() {
+        let k = c % m
+        for q in 0..BELLS { slope[k * BELLS + q] -= pulls[c] * fit.areas[c * BELLS + q] }
+    }
+    let sum = -fit.gp.llik()
+    let level_weight = 1.0 / (LEVEL_SD * LEVEL_SD * BELLS.to_f64())
+    let step_weight = 1.0 / (STEP_SD * STEP_SD)
+    for k in 0..m {
+        for i in k * BELLS..(k + 1) * BELLS {
+            let away = at[i] - fit.level[k]
+            slope[i] = slope[i] * at[i].exp() + level_weight * away
+            sum += 0.5 * level_weight * away * away
+        }
+        for i in k * BELLS + 1..(k + 1) * BELLS {
+            let step = at[i] - at[i - 1]
+            slope[i] += step_weight * step
+            slope[i - 1] -= step_weight * step
+            sum += 0.5 * step_weight * step * step
+        }
+    }
+    let away = (at[last] - NUGGET_AT) / NUGGET_SD
+    slope[last] = -by_nugget * nugget + away / NUGGET_SD
+    sum + 0.5 * away * away
+}
+
+/// Sets up the search from the separable fit `gp` of the same rows: a warp that stretches every input evenly.
+fn WarpFit.new(x: [f64], z: [f64], gp: GpSep) -> (WarpFit, Warp, Vec<f64>) needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let m = x.len() / z.len()
+    let (low, high) = (x[0..m].to_vec(), x[0..m].to_vec())
+    for i in 0..x.len() {
+        low[i % m] = std.f64.min(low[i % m], x[i])
+        high[i % m] = std.f64.max(high[i % m], x[i])
+    }
+    // An input that never changes has no range to stretch.
+    let width = [if high[k] > low[k] { high[k] - low[k] } else { 1.0 } for k in 0..m]
+    let left = left_of_zero()
+    let areas = Vec.with_capacity<f64>(x.len() * BELLS)
+    for i in 0..x.len() { for q in 0..BELLS { areas.push(area(q, (x[i] - low[i % m]) / width[i % m], left)) } }
+    let level = [(width[k] / gp.lengthscale(k).sqrt()).ln() for k in 0..m]
+    let at = [level[i / BELLS] for i in 0..m * BELLS]
+    at.push(gp.nugget().ln())
+    let inner = GpSep.new(x, z, Vec.filled<f64>(m, 1.0), gp.nugget())?
+    let warp = Warp { low, width, heights: Vec.new<f64>() }
+    (WarpFit { m, areas, level, gp: inner }, warp, at)
+}
+
+/// Learns a warp from rows `x` and responses `z`, starting from their separable fit, and the GP on the warped rows.
+///
+/// BFGS on the log posterior. It need not reach the very top: whoever asked should check that the warp predicts better.
+pub fn Warp.learn(x: [f64], z: [f64], gp: GpSep) -> (Warp, GpSep) needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite }
+    requires z.len() > 1 && x.len() % z.len() == 0 {
+    let (fit, warp, at) = WarpFit.new(x, z, gp)?
+    let p = at.len()
+    let slope = Vec.filled<f64>(p, 0.0)
+    let cost = fit.cost(at, mut slope)
+    let next = at.clone()
+    let next_slope = slope.clone()
+    let dir = slope.clone()
+    let curve = lagp.identity(p)
+    for step in 0..MAX_WARP_STEPS {
+        lagp.linalg.mul_vec(curve, p, slope, mut dir)
+        let descent = -lagp.simd.dot(dir, slope)
+        // Nothing is known of the curvature before the first step, so it is kept short.
+        let size = if step == 0 { std.f64.min(1.0, 1.0 / lagp.simd.dot(slope, slope).sqrt()) } else { 1.0 }
+        let before = cost
+        for _ in 0..30 {
+            for i in 0..p { next[i] = at[i] - size * dir[i] }
+            let trial = fit.cost(next, mut next_slope)
+            if trial <= cost + 1.0e-4 * size * descent {
+                cost = trial
+                break
+            }
+            size *= 0.5
+        }
+        if !(cost < before) { break }
+        if step == 0 {
+            // The first step shows how large the curvature is overall.
+            let (sy, yy) = (0.0f64, 0.0f64)
+            for i in 0..p {
+                let y = next_slope[i] - slope[i]
+                sy += (next[i] - at[i]) * y
+                yy += y * y
+            }
+            if sy > 0.0 { for i in 0..p { curve[i * p + i] = sy / yy } }
+        }
+        lagp.update_curve(mut curve, at, next, slope, next_slope)
+        std.slice.copy_from(mut at, next)
+        std.slice.copy_from(mut slope, next_slope)
+        if before - cost < 1.0e-6 * cost.abs() { break }
+    }
+    // The last trial may have been a rejected one.
+    let rows = fit.warped(at)
+    fit.gp.place(rows, at[p - 1].exp())?
+    warp.heights = [at[i].exp() for i in 0..p - 1]
+    (warp, fit.gp.clone())
+}

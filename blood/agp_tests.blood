@@ -1,0 +1,123 @@
+namespace lagp
+
+/// What `testdata/generate.R` recorded from R's laGP.
+@derive(std.Json)
+priv struct Recorded {
+    m: u64
+    x: Vec<f64>
+    z: Vec<f64>
+    xx: Vec<f64>
+    end: u64
+    close: u64
+    start_d: f64
+    min_d: f64
+    max_d: f64
+    shape: f64
+    rate: f64
+    cases: Vec<Case>
+}
+
+@derive(std.Json)
+priv struct Case {
+    name: str
+    mean: Vec<f64>
+    var: Vec<f64>
+    llik: Vec<f64>
+    d: Vec<f64>
+    steps: Vec<u64>
+    ids: Vec<u64>
+}
+
+priv fn recorded() -> Recorded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Recorded>(std.sys.Fs.read_text("testdata/agp.json")?)?
+}
+
+priv fn Recorded.options(r: Recorded, name: str, reference: bool) -> Options {
+    let prior = Gamma { shape: r.shape, rate: r.rate }
+    Options {
+        method: if name == "nn" { .Nearest } else if reference { .AlcReference } else { .Alc },
+        end: r.end, close: r.close,
+        lengthscale: if name == "alc-fixed" { .Fixed(r.start_d) } else { .Estimate { start: r.start_d, min: r.min_d, max: r.max_d, prior } },
+    }
+}
+
+/// In the recorded cases, any fit that took more steps than this went through Brent's search.
+priv const NEWTON_ONLY: u64 = 10
+
+/// The largest relative difference between two runs of numbers.
+priv fn gap(got: Vec<f64>, want: Vec<f64>) -> f64 {
+    let worst = 0.0
+    for i in 0..want.len() { worst = std.f64.max(worst, (got[i] - want[i]).abs() / want[i].abs()) }
+    worst
+}
+
+/// Runs case `name` as R did and checks predictions, fits, step counts and designs.
+priv fn agrees(r: Recorded, data: Data, name: str, reference: bool) -> bool needs { std.tasks.Tasks, std.test.Asserts }
+    fails { BadShape, BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let opts = r.options(name, reference)
+    let got = predict(data, r.xx, opts)?
+    let local = Local.new(data, opts)
+    for c in r.cases {
+        if c.name != name { continue }
+        assert got.len() == c.mean.len()
+        assert gap([p.mean for p in got], c.mean) < 1.0e-6
+        assert gap([p.var for p in got], c.var) < 1.0e-5
+        assert gap([p.llik for p in got], c.llik) < 1.0e-6
+        // Newton lands within 1e-7. Where both sides fall back to Brent's search, the likelihood is so
+        // flat that rounding hides its peak: a search without derivatives finds it to about 1e-6.
+        assert gap([p.d for p in got], c.d) < 1.0e-5
+        for i in 0..got.len() { assert got[i].steps == c.steps[i] || c.steps[i] > NEWTON_ONLY }
+        for i in 0..got.len() {
+            let _ = local.predict(data, r.xx[i * r.m..(i + 1) * r.m])?
+            let ours = local.search.ids.clone()
+            let theirs = c.ids.slice(i * r.end, (i + 1) * r.end)
+            ours.sort()
+            theirs.sort()
+            assert ours == theirs
+        }
+        return true
+    }
+    false
+}
+
+test "predictions, lengthscales, step counts and designs match R's laGP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = recorded()?
+        let data = Data.from_rows(r.x, r.m, r.z.clone())?
+        assert agrees(r, data, "alc", false)?
+        assert agrees(r, data, "alc", true)?
+        assert agrees(r, data, "alc-fixed", false)?
+        assert agrees(r, data, "alc-fixed", true)?
+        assert agrees(r, data, "nn", false)?
+    }
+}
+
+test "select_nearest splits off the k smallest, ties included" {
+    let ok = true
+    for n in 1..40 {
+        for k in 0..n + 1 {
+            let near = [Near { dist: ((i * 31 + 7) % 11).to_f64(), id: i } for i in 0..n]
+            select_nearest(mut near, k)
+            let below = std.f64.NEG_INFINITY
+            for i in 0..k { below = std.f64.max(below, near[i].dist) }
+            for i in k..n { ok = ok && near[i].dist >= below }
+        }
+    }
+    assert ok
+}
+
+test "bad shapes and designs are refused" {
+    let bad = try { Data.from_rows([1.0, 2.0, 3.0], 2, [0.0, 0.0])? }
+    assert bad.is_err()
+    provide { std.tasks.PoolTasks } {
+        let data = Data.from_rows([0.0, 1.0, 2.0, 3.0], 1, [0.0, 0.0, 0.0, 0.0])?
+        let refused = try {
+            predict(data, [0.5], Options { lengthscale: .Fixed(1.0) })?
+            false
+        } catch {
+            BadDesign { n, .. } => n == 4
+            _ => ?
+        }
+        assert refused
+    }
+}

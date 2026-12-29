@@ -1,0 +1,150 @@
+/// Choosing the few points of a large data set that a prediction at one location should rest on.
+namespace lagp
+
+/// A point and its squared distance to the location.
+@derive(Copy, Eq)
+pub struct Near { pub dist: f64, pub id: u64 }
+
+/// Whether `a` ranks before `b`: nearer, or as near and earlier in the data.
+@inline(always)
+pub fn Near.before(a: Near, b: Near) -> bool { a.dist < b.dist || (a.dist == b.dist && a.id < b.id) }
+
+/// The buffers one design search needs, reused from one location to the next.
+pub struct Search {
+    /// A block of squared distances to the location, and the points that may be among its `close` nearest.
+    priv dist: Vec<f64>
+    priv near: Vec<Near>
+    /// The candidates' coordinates: `m` runs of `close`.
+    priv x: Vec<f64>
+    /// Each candidate's variance, and its covariance with the location, given the design so far.
+    priv var: Vec<f64>
+    priv cov: Vec<f64>
+    /// Row `t` is the candidates' column of the Cholesky factor for the `t`-th design point.
+    priv factor: Vec<f64>
+    priv coef: Vec<f64>
+    /// The indices of the chosen points, in the order they were chosen.
+    pub ids: Vec<u64>
+}
+
+pub fn Search.new(data: Data, end: u64, close: u64) -> Search {
+    Search {
+        dist: Vec.filled(std.num.max(close, BLOCK), 0.0), near: Vec.with_capacity(2 * (close + BLOCK)),
+        x: Vec.filled(data.m * close, 0.0),
+        var: Vec.filled(close, 0.0), cov: Vec.filled(close, 0.0),
+        factor: Vec.filled(end * close, 0.0), coef: Vec.filled(end, 0.0),
+        ids: Vec.with_capacity(end),
+    }
+}
+
+/// Moves the `k` nearest entries of `near` to its front, in no particular order (Hoare's quickselect).
+pub fn select_nearest(mut near: [Near], k: u64) {
+    if k == 0 || k >= near.len() { return }
+    let lo: u64 = 0
+    let hi = near.len() - 1
+    while lo < hi {
+        let pivot = median(near[lo], near[lo + (hi - lo) / 2], near[hi])
+        let i = lo
+        let j = hi
+        while i <= j {
+            while near[i].before(pivot) { i += 1 }
+            while pivot.before(near[j]) { j -= 1 }
+            if i > j { break }
+            std.slice.swap(mut near, i, j)
+            i += 1
+            if j == 0 { break }
+            j -= 1
+        }
+        if k <= j { hi = j } else if k >= i { lo = i } else { return }
+    }
+}
+
+priv fn median(a: Near, b: Near, c: Near) -> Near {
+    let (lo, hi) = if a.before(b) { (a, b) } else { (b, a) }
+    if c.before(lo) { lo } else if hi.before(c) { hi } else { c }
+}
+
+/// How many points are measured at a time: few enough that their distances stay in the nearest cache.
+priv const BLOCK: u64 = 1024
+
+/// Leaves the `close` points of `data` nearest to `x` in `s.near`, in the order of [[Near.before]].
+/// That order is what lets [[Live]] keep the list up to date and still get the same answers to the last bit.
+pub fn Search.gather(mut s: Search, data: Data, x: [f64], close: u64) {
+    s.near.clear()
+    // Past `bound` lie at least `close` nearer points, so most of a large data set is measured and dropped.
+    let bound = std.f64.INFINITY
+    let from: u64 = 0
+    while from < data.n {
+        let to = std.num.min(from + BLOCK, data.n)
+        let len = to - from
+        std.slice.fill(mut s.dist[0..len], 0.0)
+        for k in 0..data.m { lagp.simd.add_sq_diff(data.column(k)[from..to], x[k], mut s.dist[0..len]) }
+        for i in 0..len { if s.dist[i] <= bound { s.near.push(Near { dist: s.dist[i], id: from + i }) } }
+        if s.near.len() >= 2 * close + BLOCK {
+            select_nearest(mut s.near, close)
+            s.near.truncate(close)
+            bound = 0.0
+            for p in s.near { bound = std.f64.max(bound, p.dist) }
+        }
+        from = to
+    }
+    select_nearest(mut s.near, close)
+    s.near.truncate(close)
+    s.near.sort_unstable_by { a, b => if a.before(b) { .Less } else if b.before(a) { .Greater } else { .Equal } }
+}
+
+/// Takes `near` as what [[Search.gather]] would have found.
+pub fn Search.recall(mut s: Search, near: [Near]) {
+    s.near.clear()
+    for p in near { s.near.push(p) }
+}
+
+/// Forgets the point `id`, if it was gathered.
+pub fn Search.drop(mut s: Search, id: u64) { s.near.retain { p => p.id != id } }
+
+/// All the gathered points: `method = "nn"` in R.
+pub fn Search.nearest(mut s: Search) {
+    s.ids.clear()
+    for p in s.near { s.ids.push(p.id) }
+}
+
+/// Of the `close` gathered points the `start` nearest, then the greedy ALC choices up to `end`: `method = "alc"` in R.
+///
+/// ALC rates a candidate by how much observing it would shrink the variance at `x`, which is
+/// `cov(c, x)^2 / var(c)` given the design so far. C rebuilds both from `K^-1` for every candidate
+/// and step, at `O(t^2)` for `t` design points. Here they are kept up to date instead: choosing
+/// a point adds one column to a partial Cholesky factorization of the candidates, at `O(t)` each.
+/// `lagp.reference.alc` keeps the C arithmetic, and the tests hold the two to the same designs.
+pub fn Search.alc(mut s: Search, data: Data, start: u64, end: u64, close: u64, d: f64, nugget: f64) {
+    for k in 0..data.m {
+        let col = data.column(k)
+        for c in 0..close { s.x[k * close + c] = col[s.near[c].id] }
+    }
+    for c in 0..close { s.cov[c] = s.near[c].dist }
+    lagp.simd.correlate(mut s.cov, d)
+    std.slice.fill(mut s.var, 1.0 + nugget)
+    s.ids.clear()
+    let best: u64 = 0
+    for t in 0..end {
+        let pick = if t < start { t } else { best }
+        s.ids.push(s.near[pick].id)
+        if t + 1 == end { break }
+        best = s.condition(pick, t, close, data.m, d)
+    }
+}
+
+/// Conditions every candidate on the `t`-th choice, `pick`, and answers the best next one.
+priv fn Search.condition(mut s: Search, pick: u64, t: u64, close: u64, m: u64, d: f64) -> u64 {
+    let (from, to) = (t * close, (t + 1) * close)
+    std.slice.fill(mut s.factor[from..to], 0.0)
+    for k in 0..m {
+        lagp.simd.add_sq_diff(s.x[k * close..(k + 1) * close], s.x[k * close + pick], mut s.factor[from..to])
+    }
+    lagp.simd.correlate(mut s.factor[from..to], d)
+    for r in 0..t { s.coef[r] = -s.factor[r * close + pick] }
+    let root = s.var[pick].sqrt()
+    // The rows before `from` are read while row `t` is written, so the new row is built in `s.dist`.
+    std.slice.copy_from(mut s.dist[0..close], s.factor[from..to])
+    lagp.simd.add_rows(s.coef[0..t], s.factor, close, mut s.dist[0..close])
+    let best = lagp.simd.absorb(s.dist[0..close], 1.0 / root, s.cov[pick] / root, mut s.factor[from..to], mut s.var, mut s.cov, pick)
+    best
+}

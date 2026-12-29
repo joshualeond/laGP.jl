@@ -1,0 +1,51 @@
+namespace lagp.dense
+
+/// Correlations of `n` points on a line, with a nugget.
+priv fn sample(n: u64) -> Vec<f64> {
+    [{
+        let t = (c / n).to_f64() - (c % n).to_f64()
+        (-t * t / 5.0).exp() + (if c / n == c % n { 0.01 } else { 0.0 })
+    } for c in 0..n * n]
+}
+
+/// The inverse of `sample(n)`.
+priv fn inverse(n: u64) -> Vec<f64> needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let u = sample(n)
+    let w = Vec.filled<f64>(n * n, 0.0)
+    let out = Vec.filled<f64>(n * n, 0.0)
+    cholesky(mut u, n)?
+    invert(u, n, mut w, mut out)
+    out
+}
+
+test "invert undoes a matrix of any size around the block size" {
+    provide { std.tasks.PoolTasks } {
+        for n in [1u64, 5, 63, 64, 65, 129, 200] {
+            let id = Vec.filled<f64>(n * n, 0.0)
+            lagp.simd.mul_symmetric(sample(n), inverse(n)?, n, mut id)
+            let worst = 0.0
+            for i in 0..n * n { worst = std.f64.max(worst, (id[i] - (if i / n == i % n { 1.0 } else { 0.0 })).abs()) }
+            assert worst < 1.0e-10
+        }
+    }
+}
+
+test "the pool and a single thread agree to the last bit" {
+    let pooled = provide { std.tasks.PoolTasks } { inverse(200)? }
+    let alone = provide { std.tasks.Tasks.Deterministic } { inverse(200)? }
+    assert pooled == alone
+}
+
+test "a failed pivot is named, past the first block too" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample(100)
+        a[80 * 100 + 80] = -1.0
+        let pivot = try {
+            cholesky(mut a, 100)?
+            1000
+        } catch {
+            lagp.linalg.NotPositiveDefinite { pivot } => pivot
+        }
+        assert pivot == 80
+    }
+}

@@ -1,0 +1,55 @@
+namespace lagp
+
+/// 200 points of the unit square, and a wave along the first input that is ten times faster past the middle.
+priv fn uneven() -> (Vec<f64>, Vec<f64>) {
+    let rng = std.rand.seeded(1)
+    let x = [rng.unit() for _ in 0..400]
+    let z = [std.f64.sin(3.0 * bent(x[2 * i])) + 0.3 * x[2 * i + 1] for i in 0..200]
+    (x, z)
+}
+
+priv fn bent(v: f64) -> f64 { if v < 0.5 { v } else { 0.5 + 10.0 * (v - 0.5) } }
+
+test "the normal distribution function hits its known values" {
+    assert normal_below(0.0) == 0.5
+    assert (normal_below(1.0) - 0.841_344_746_068_542_9).abs() < 1.0e-14
+    assert (normal_below(-3.0) - 0.001_349_898_031_630_094_6).abs() < 1.0e-14
+    assert normal_below(9.0) == 1.0 && normal_below(-9.0) == 0.0
+}
+
+test "the gradient a warp is learned by matches differences" {
+    provide { std.tasks.PoolTasks } {
+        let (x, z) = uneven()
+        let gp = GpSep.new(x, z, [0.2, 3.0], 1.0e-3)?
+        let (fit, _, at) = WarpFit.new(x, z, gp)?
+        for i in 0..at.len() { at[i] += 0.1 * (i % 3).to_f64() }
+        let slope = Vec.filled<f64>(at.len(), 0.0)
+        let unused = slope.clone()
+        let _ = fit.cost(at, mut slope)
+        for i in 0..at.len() {
+            let (up, down) = (at.clone(), at.clone())
+            up[i] += 1.0e-5
+            down[i] -= 1.0e-5
+            let want = (fit.cost(up, mut unused) - fit.cost(down, mut unused)) / 2.0e-5
+            assert (slope[i] - want).abs() < 1.0e-4 * std.f64.max(1.0, want.abs())
+        }
+    }
+}
+
+test "a warp stretches the busy half, always rises, and goes on straight past its range" {
+    provide { std.tasks.PoolTasks } {
+        let (x, z) = uneven()
+        let (warp, _) = Warp.learn(x, z, GpSep.new(x, z, [0.2, 3.0], 1.0e-3)?)?
+        assert warp.stretch(0, 0.8) > 3.0 * warp.stretch(0, 0.2)
+        let line = Vec.new<f64>()
+        for i in 0..41 {
+            line.push(-1.0 + 0.1 * i.to_f64())
+            line.push(0.5)
+        }
+        let there = warp.at(line)
+        for i in 1..41 { assert there[2 * i] > there[2 * i - 2] }
+        for i in [1u64, 39u64] { assert (there[2 * i + 2] - 2.0 * there[2 * i] + there[2 * i - 2]).abs() < 1.0e-9 }
+        // A row's warp does not depend on the rows it comes with.
+        for i in 0..41 { assert warp.at(line[2 * i..2 * i + 2]) == there.slice(2 * i, 2 * i + 2) }
+    }
+}

@@ -1,0 +1,264 @@
+/// Is it worth relearning the settings of a map as data arrive? Maps that keep their first tuning against maps that learn a
+/// new one, after the same observations.
+///
+///     tuned made-up M              three made-up surfaces of M inputs, from 300 runs to 12,000
+///     tuned hubble DIR FROM TO     the drag study, from FROM runs to TO
+///     tuned live DIR FROM TO       the drag study as a stream, with the learning in the background
+///
+/// `only=N` at the end runs one of the ways of learning, counted from 0, instead of all.
+namespace lagp.tools.tuned
+
+priv const FROM: u64 = 300
+priv const TO: u64 = 12_000
+priv const PLACES: u64 = 1000
+priv const REPEATS: u64 = 3
+
+/// How a map may learn: with a trend allowed or not, a warp allowed or not, and from how large a sample.
+priv struct Way { name: str, relearns: bool = true, trend: bool = true, warp: bool = false, sample: u64 = 1000 }
+
+priv fn ways() -> Vec<Way> {
+    [Way { name: "frozen", relearns: false, trend: false }, Way { name: "relearned", trend: false }, Way { name: "trend allowed" },
+        Way { name: "trend allowed, sample of 2000", sample: 2000 }, Way { name: "trend and warp allowed", warp: true }]
+}
+
+priv fn Way.plan(w: Way) -> lagp.tuned.Plan { lagp.tuned.Plan { sample: w.sample, trend: w.trend, warp: w.warp } }
+
+/// The scores of the maps that learned one way, and how many of them kept a trend or a warp.
+priv struct Tally { scores: Vec<Score>, trends: u64, warps: u64 }
+
+priv fn Tally.add(mut all: Tally, t: lagp.tuned.Tuned, truth: [f64], relative: bool) {
+    all.scores.push(judge(t, truth, relative))
+    if t.tuning.trend.is_some() { all.trends += 1 }
+    if t.tuning.warp.is_some() { all.warps += 1 }
+}
+
+priv fn Tally.report(all: Tally) -> str {
+    "${Score.report(all.scores)}, kept ${all.trends} trends and ${all.warps} warps of ${all.scores.len()}; each ${[s.error for s in all.scores]}"
+}
+
+/// Root mean squared error, in percent of the spread of the truth or, with `relative`, of the truth itself; and the shares of the
+/// truth inside the map's 95% intervals and inside 1.96 standard errors.
+@derive(Copy)
+priv struct Score { error: f64, held: f64, plain: f64 }
+
+priv fn judge(t: lagp.tuned.Tuned, truth: [f64], relative: bool) -> Score {
+    let (_, spread) = lagp.tools.satdrag.moments(truth)
+    let narrow = 1.96 / t.margin()
+    let said = t.forecasts()
+    let squares = 0.0
+    let (held, plain) = (0u64, 0u64)
+    for i in 0..truth.len() {
+        let miss = (said[i].mean - truth[i]).abs()
+        let unit = if relative { truth[i] } else { spread }
+        squares += miss * miss / (unit * unit)
+        let reach = said[i].high - said[i].mean
+        if miss <= reach { held += 1 }
+        if miss <= narrow * reach { plain += 1 }
+    }
+    let n = truth.len().to_f64()
+    Score { error: 100.0 * (squares / n).sqrt(), held: 100.0 * held.to_f64() / n, plain: 100.0 * plain.to_f64() / n }
+}
+
+/// The average of some scores, in words.
+priv fn Score.report(all: [Score]) -> str {
+    let n = all.len().to_f64()
+    let (error, held, plain) = (0.0f64, 0.0f64, 0.0f64)
+    for s in all {
+        error += s.error / n
+        held += s.held / n
+        plain += s.plain / n
+    }
+    "$error% error, intervals hold $held% (uncorrected $plain%)"
+}
+
+/// A map tuned on the first `learned` rows that has since taken in the rest.
+priv fn grown(x: [f64], z: [f64], xx: [f64], m: u64, learned: u64, p: lagp.tuned.Plan) -> lagp.tuned.Tuned
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let t = lagp.tuned.Tuned.new(x[0..learned * m], z[0..learned], xx, m, p)?
+    while t.len() < z.len() {
+        // Small steps: a batch is tested on the map as it was before the whole of it.
+        let n = t.len()
+        let to = std.num.min(n + n / 5, z.len())
+        let _ = t.add(x[n * m..to * m], z[n..to])?
+    }
+    t
+}
+
+/// The size at which a map that relearns at every doubling from `from` has last done so by `to`.
+priv fn last_lesson(from: u64, to: u64) -> u64 {
+    let at = from
+    while 2 * at <= to { at *= 2 }
+    at
+}
+
+priv fn made_up(m: u64, ways: [Way]) needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    for f in [lagp.tools.dims.Surface.Even, .Fading, .Front] {
+        std.sys.Stdio.write_out("$f, $m inputs\n")?
+        for way in ways {
+            let all = Tally { scores: [], trends: 0, warps: 0 }
+            for seed in 0..REPEATS {
+                let rng = std.rand.seeded(100 * m + seed)
+                let x = lagp.tools.dims.uniform(mut rng, TO * m)
+                let xx = lagp.tools.dims.uniform(mut rng, PLACES * m)
+                let learned = if way.relearns { last_lesson(FROM, TO) } else { FROM }
+                let t = grown(x, lagp.tools.dims.outputs(f, x, m), xx, m, learned, way.plan())?
+                all.add(t, lagp.tools.dims.outputs(f, xx, m), false)
+            }
+            std.sys.Stdio.write_out("  ${way.name}: ${all.report()}\n")?
+        }
+    }
+}
+
+/// The drag study's raw data: training inputs and outputs, and the first test runs.
+priv struct Drag { x: Vec<f64>, z: Vec<f64>, xx: Vec<f64>, zz: Vec<f64> }
+
+priv fn drag(dir: str, places: u64) -> Drag needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = lagp.tools.satdrag.M
+    let xx = lagp.read_f64s(std.path.join(dir, "xx.bin"))?
+    let zz = lagp.read_f64s(std.path.join(dir, "zz.bin"))?
+    Drag { x: lagp.read_f64s(std.path.join(dir, "x.bin"))?, z: lagp.read_f64s(std.path.join(dir, "z.bin"))?,
+        xx: xx.slice(0, places * m), zz: zz.slice(0, places) }
+}
+
+priv fn hubble(dir: str, from: u64, to: u64, ways: [Way]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = lagp.tools.satdrag.M
+    let d = drag(dir, 2000)?
+    for way in ways {
+        let all = Tally { scores: [], trends: 0, warps: 0 }
+        for repeat in 0..REPEATS {
+            let first = repeat * (d.z.len() / REPEATS)
+            let learned = if way.relearns { last_lesson(from, to) } else { from }
+            let t = grown(d.x[first * m..(first + to) * m], d.z[first..first + to], d.xx, m, learned, way.plan())?
+            all.add(t, d.zz, true)
+            if t.tuning.warp is .Some(warp) {
+                // The last input is the angle of the solar panels.
+                let across = [warp.stretch(m - 1, 0.1 * i.to_f64()) for i in 0..11]
+                std.sys.Stdio.write_out("  stretch across the panel angle: $across\n")?
+            }
+        }
+        std.sys.Stdio.write_out("${way.name}: ${all.report()}\n")?
+    }
+}
+
+/// Feeds the runs from `from` on, `STEP` at a time at a steady pace, and leaves the taking in to [[lagp.tuned.follow]].
+priv fn send(feed: std.sync.Channel<lagp.tuned.Batch>, d: Drag, from: u64, to: u64) needs { std.tasks.Tasks } {
+    let m = lagp.tools.satdrag.M
+    let n = from
+    while n < to {
+        let next = std.num.min(n + STEP, to)
+        let _ = feed.send(lagp.tuned.Batch { rows: d.x[n * m..next * m].to_vec(), z: d.z.slice(n, next) })
+        n = next
+        try { std.tasks.sleep(std.time.millis(PACE_MS))? } catch { std.tasks.Cancelled {} => break }
+    }
+    std.sync.Channel.close(feed)
+}
+
+/// Runs a batch, and how long until the next: some 100 runs a second. A small map costs many refits an arrival, so a much faster feed
+/// than this leaves the lessons no processor to run on.
+priv const STEP: u64 = 1
+/// Locations of the streamed map.
+priv const WATCHED: u64 = 500
+priv const PACE_MS: i64 = 10
+
+/// When the board changed: milliseconds since the start, observations, and what the tuning was learned from.
+@derive(Copy)
+priv struct Post { ms: f64, n: u64, learned_at: u64 }
+
+priv fn watch(on: std.sync.Mutex<lagp.tuned.View>, stop: std.sync.Atomic<bool>) -> Vec<Post> needs { std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let out = Vec.new<Post>()
+    let (seen, under) = (0u64, 0u64)
+    loop {
+        let last = stop.load(.Acquire)
+        let (n, learned_at) = on.with { v => (v.n, v.learned_at) }
+        if n != seen || learned_at != under {
+            out.push(Post { ms: lagp.tools.satdrag.ms_since(began), n, learned_at })
+            seen = n
+            under = learned_at
+        }
+        if last { return out }
+        try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled {} => return out }
+    }
+}
+
+priv fn stream(dir: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = lagp.tools.satdrag.M
+    let d = drag(dir, WATCHED)?
+    if from == 0 || to > d.z.len() || from > to { fail lagp.BadShape { want: to, got: d.z.len() } }
+    let t = lagp.tuned.Tuned.new(d.x[0..from * m], d.z[0..from], d.xx, m, Way { name: "live", warp: true }.plan())?
+    std.sys.Stdio.write_out("at $from: ${Score.report([judge(t, d.zz, true)])}\n")?
+    let feed = std.sync.Channel.new<lagp.tuned.Batch>(1000)
+    defer std.sync.Channel.release(move feed)
+    let on = std.sync.Mutex.new(t.view())
+    defer lagp.tuned.close(move on)
+    let stop = std.sync.Atomic.new(false)
+    let posts = scope {
+        let watcher = fork { watch(on, stop) }
+        errdefer std.tasks.Task.cancel(move watcher)
+        let sender = fork { send(feed, d, from, to) }
+        errdefer std.tasks.Task.cancel(move sender)
+        lagp.tuned.follow(mut t, feed, on)?
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move sender)
+        std.tasks.Task.join_ok(move watcher)
+    }
+    // Learning starts when the data have doubled, and ends when the board says so.
+    let (calm, busy) = (Vec.new<f64>(), Vec.new<f64>())
+    for i in 1..posts.len() {
+        let gap = posts[i].ms - posts[i - 1].ms
+        if posts[i].n > 2 * posts[i].learned_at { busy.push(gap) } else { calm.push(gap) }
+    }
+    for i in 1..posts.len() {
+        if posts[i].learned_at != posts[i - 1].learned_at {
+            std.sys.Stdio.write_out("${posts[i].ms} ms: at ${posts[i].n} runs, took over a tuning learned from ${posts[i].learned_at}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("${to - from} runs in ${posts[posts.len() - 1].ms} ms\n")?
+    for (name, gaps) in [("on its own", calm), ("while learning", busy)] {
+        if gaps.len() == 0 { continue }
+        let sorted = gaps.clone()
+        std.slice.sort_f64(mut sorted)
+        std.sys.Stdio.write_out("  $name: ${sorted.len()} updates, median ${sorted[sorted.len() / 2]} ms apart, 99% ${sorted[sorted.len() * 99 / 100]} ms, longest ${sorted[sorted.len() - 1]} ms\n")?
+    }
+    std.sys.Stdio.write_out("at $to: ${Score.report([judge(t, d.zz, true)])}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        // A last word `only=N` runs one way of learning instead of all.
+        let ways = ways()
+        if args.len() > 0 && args[args.len() - 1].starts_with("only=") {
+            let n = std.num.parse_u64(args[args.len() - 1][5..]) ?? ways.len()
+            if n < ways.len() { ways = [ways[n].clone()] }
+            args = args.slice(0, args.len() - 1)
+        }
+        try {
+            if args.len() == 2 && args[0] == "made-up" { made_up(std.num.parse_u64(args[1])?, ways)?; return 0 }
+            if args.len() == 4 && args[0] == "hubble" { hubble(args[1], std.num.parse_u64(args[2])?, std.num.parse_u64(args[3])?, ways)?; return 0 }
+            if args.len() == 4 && args[0] == "live" { stream(args[1], std.num.parse_u64(args[2])?, std.num.parse_u64(args[3])?)?; return 0 }
+            std.sys.Stdio.eprintln("usage: tuned made-up M | hubble DIR FROM TO | live DIR FROM TO")
+            2
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("M, FROM and TO are whole numbers")
+                2
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $path")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            lagp.BadShape { .. } | lagp.BadDesign { .. } => {
+                std.sys.Stdio.eprintln("the files in DIR do not fit together, or there are too few runs")
+                1
+            }
+        }
+    }
+}

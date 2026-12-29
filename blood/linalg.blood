@@ -1,0 +1,69 @@
+/// Dense symmetric matrices of side `n`, stored row after row in one `[f64]`.
+namespace lagp.linalg
+
+/// The matrix has no Cholesky factor: rounding left a pivot at or below zero.
+@derive(Copy, Eq, Show)
+pub struct NotPositiveDefinite { pub pivot: u64 }
+
+/// Overwrites the upper triangle of `a` with `U`, where `U' U = a`, using `coef` and `row` as scratch.
+/// The strict lower triangle keeps its old values.
+///
+/// Row `j` of `U` is what is left of row `j` of `a` after the rows above it: whole rows, end to end in memory.
+pub fn cholesky(mut a: [f64], n: u64, mut coef: [f64], mut row: [f64]) fails { NotPositiveDefinite }
+    requires a.len() == n * n && coef.len() == n && row.len() == n {
+    for j in 0..n {
+        for k in 0..j { coef[k] = -a[k * n + j] }
+        std.slice.copy_from(mut row[j..n], a[j * n + j..(j + 1) * n])
+        lagp.simd.add_rows(coef[0..j], a[j..], n, mut row[j..n])
+        if !(row[j] > 0.0) { fail NotPositiveDefinite { pivot: j } }
+        let inv = 1.0 / row[j].sqrt()
+        for i in j..n { a[j * n + i] = row[i] * inv }
+    }
+}
+
+/// `log |U' U|` for a factor from [[cholesky]].
+pub fn log_det(u: [f64], n: u64) -> f64 requires u.len() == n * n {
+    let sum = 0.0
+    for i in 0..n { sum += u[i * n + i].ln() }
+    2.0 * sum
+}
+
+/// Writes `(U' U)^-1` to `out`, both triangles, using `w`, `coef` and `row` as scratch.
+///
+/// Row `i` of `W = U'^-1` is `(e_i - sum(U[k][i] W[k]) for k < i) / U[i][i]`, and the inverse is `W' W`.
+pub fn invert(u: [f64], n: u64, mut w: [f64], mut coef: [f64], mut row: [f64], mut out: [f64])
+    requires u.len() == n * n && w.len() == n * n && coef.len() == n && row.len() == n && out.len() == n * n {
+    for i in 0..n {
+        std.slice.fill(mut row[0..i], 0.0)
+        for k in 0..i { coef[k] = u[k * n + i] }
+        lagp.simd.add_rows(coef[0..i], w, n, mut row[0..i])
+        let inv = 1.0 / u[i * n + i]
+        for j in 0..i { w[i * n + j] = -inv * row[j] }
+        w[i * n + i] = inv
+        for j in (i + 1)..n { w[i * n + j] = 0.0 }
+    }
+    // Column `i` of `W` is zero above row `i`, so entry `(i, j <= i)` sums over rows `i..n` alone.
+    for i in 0..n {
+        for k in i..n { row[k - i] = w[k * n + i] }
+        std.slice.fill(mut out[i * n..i * n + i + 1], 0.0)
+        lagp.simd.add_rows(row[0..n - i], w[i * n..], n, mut out[i * n..i * n + i + 1])
+        for j in 0..i { out[j * n + i] = out[i * n + j] }
+    }
+}
+
+/// `out = a x` for a matrix whose rows start `ld` apart; `out` is as long as the matrix is tall.
+pub fn mul_vec(a: [f64], ld: u64, x: [f64], mut out: [f64]) requires x.len() <= ld {
+    for i in 0..out.len() {
+        out[i] = lagp.simd.dot(a[i * ld..i * ld + x.len()], x)
+    }
+}
+
+/// `tr(a a)`.
+pub fn trace_of_square(a: [f64], n: u64) -> f64 requires a.len() == n * n {
+    let sum = 0.0
+    for i in 0..n {
+        sum += a[i * n + i] * a[i * n + i]
+        for j in 0..i { sum += 2.0 * a[i * n + j] * a[j * n + i] }
+    }
+    sum
+}

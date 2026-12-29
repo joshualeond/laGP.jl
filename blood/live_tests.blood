@@ -1,0 +1,93 @@
+namespace lagp
+
+/// The fractional part of `i * by`: points that never fall into step.
+priv fn scatter(i: u64, by: f64) -> f64 {
+    let v = i.to_f64() * by
+    v - v.floor()
+}
+
+/// `n` points of the unit square. With `coarse` they lie on a grid, so that ties and repeats abound.
+priv fn points(n: u64, skip: u64, coarse: bool) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(2 * n)
+    for i in skip..skip + n {
+        for v in [scatter(i, 0.618_033_988_7), scatter(i, 0.754_877_666_2)] {
+            out.push(if coarse { (v * 12.0).floor() / 12.0 } else { v })
+        }
+    }
+    out
+}
+
+priv fn outputs(x: [f64]) -> Vec<f64> { [std.f64.sin(6.0 * x[2 * i]) + x[2 * i + 1] * x[2 * i + 1] for i in 0..x.len() / 2] }
+
+priv fn settings(method: Method) -> Options {
+    let prior = Gamma { shape: 1.5, rate: 3.0 }
+    Options { method, end: 20, close: 60, lengthscale: .Estimate { start: 0.1, min: 1.0e-4, max: 5.0, prior } }
+}
+
+/// Whether two sets of predictions are the same to the last bit.
+priv fn same(a: [Prediction], b: [Prediction]) -> bool {
+    if a.len() != b.len() { return false }
+    let ok = true
+    for i in 0..a.len() {
+        ok = ok && a[i].mean == b[i].mean && a[i].var == b[i].var && a[i].llik == b[i].llik && a[i].d == b[i].d && a[i].steps == b[i].steps
+    }
+    ok
+}
+
+test "after every arrival the predictions are those of a fresh run, bit for bit" {
+    provide { std.tasks.PoolTasks } {
+        for coarse in [false, true] {
+            let x = points(400, 0, coarse)
+            let z = outputs(x)
+            let xx = points(40, 1000, coarse)
+            for method in [Method.Nearest, .Alc, .AlcReference] {
+                let opts = settings(method)
+                let live = Live.new(Data.from_rows(x[0..600], 2, z.slice(0, 300))?, xx, opts)?
+                let n: u64 = 300
+                let refitted: u64 = 0
+                for size in [1u64, 1, 1, 1, 6, 0, 30, 59] {
+                    let to = n + size
+                    let change = live.add(x[2 * n..2 * to], z[n..to])?
+                    assert change.added == size
+                    refitted += change.refitted
+                    n = to
+                    assert same(live.predictions(), predict(Data.from_rows(x[0..2 * n], 2, z.slice(0, n))?, xx, opts)?)
+                }
+                assert refitted > 0
+            }
+        }
+    }
+}
+
+test "an arrival far from every location costs no refit" {
+    provide { std.tasks.PoolTasks } {
+        let x = points(300, 0, false)
+        let live = Live.new(Data.from_rows(x, 2, outputs(x))?, points(40, 1000, false), settings(.Nearest))?
+        assert live.add([9.0, 9.0], [1.0])? == Change { added: 1, refitted: 0 }
+        assert live.data.n == 301
+    }
+}
+
+test "a location that cannot be fitted stays due" {
+    provide { std.tasks.PoolTasks } {
+        let x = points(300, 0, false)
+        let opts = Options { method: .Nearest, end: 20, close: 60, nugget: 0.0, lengthscale: .Fixed(0.01) }
+        let live = Live.new(Data.from_rows(x, 2, outputs(x))?, [0.5, 0.5], opts)?
+        // Without a nugget, the same point twice makes the covariance singular.
+        let twice = try { live.add([0.5, 0.5, 0.5, 0.5], [1.0, 1.0])?; false } catch { lagp.linalg.NotPositiveDefinite { .. } => true, _ => ? }
+        assert twice
+        assert live.data.n == 302
+        let again = try { live.add([9.0, 9.0], [1.0])?; false } catch { lagp.linalg.NotPositiveDefinite { .. } => true, _ => ? }
+        assert again
+    }
+}
+
+test "rows that do not match their outputs are refused, and nothing is added" {
+    provide { std.tasks.PoolTasks } {
+        let x = points(300, 0, false)
+        let live = Live.new(Data.from_rows(x, 2, outputs(x))?, [0.5, 0.5], settings(.Nearest))?
+        let refused = try { live.add([0.5, 0.5, 0.5], [1.0])?; false } catch { BadShape { want, got } => want == 2 && got == 3, _ => ? }
+        assert refused
+        assert live.data.n == 300
+    }
+}

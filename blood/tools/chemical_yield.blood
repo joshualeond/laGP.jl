@@ -1,0 +1,112 @@
+/// The model half of `examples/chemical_yield_rsm.jl`: Bayesian optimization of a synthetic chemical yield with
+/// [[lagp.GpSep]]. Writes what `tools/chemical_yield.jl` needs to draw it beside laGP.jl's.
+///
+///     chemical-yield OUT.json [exact]
+///
+/// `exact` pins the nugget near zero, as suits a yield without noise, where the Julia example estimates it.
+namespace lagp.tools.chemical_yield
+
+/// Points along each side of the prediction grid.
+priv const SIDE: u64 = 80
+priv const ROUNDS: u64 = 15
+/// Enough of a nugget to factor the covariance, and no more.
+priv const JITTER: f64 = 1.0e-8
+
+/// Sevenths of the unit square: the Latin hypercube `Random.seed!(42)` gives the Julia example.
+priv const DESIGN: [u64; 16] = [0, 4, 4, 0, 1, 1, 5, 7, 7, 5, 3, 3, 6, 2, 2, 6]
+
+/// One fit, predicted over the grid with the first coordinate running fastest.
+@derive(std.Json)
+priv struct Fit { n: u64, d: Vec<f64>, g: f64, llik: f64, mean: Vec<f64>, std: Vec<f64>, ei: Vec<f64> }
+
+/// Every experiment, and the fit before each round and after the last. `ms` is the time all the fits took.
+@derive(std.Json)
+priv struct Run { x: Vec<f64>, y: Vec<f64>, ms: f64, fits: Vec<Fit> }
+
+/// The yield, in percent, at temperature `t` and pressure `p`, both scaled to `[0, 1]`.
+priv fn yield_at(t: f64, p: f64) -> f64 {
+    48.0 + bump(45.0, 25.0, t - 0.533, 8.0, p - 0.611) + bump(26.0, 20.0, t - 0.167, 15.0, p - 0.20) + bump(22.0, 18.0, t - 0.833, 12.0, p - 0.833)
+}
+
+priv fn bump(height: f64, a: f64, t: f64, b: f64, p: f64) -> f64 { height * (-a * t * t - b * p * p).exp() }
+
+/// How much a draw with this mean and standard deviation is expected to beat `best` by.
+priv fn expected_improvement(mean: f64, sd: f64, best: f64) -> f64 {
+    if sd <= 1.0e-10 { return 0.0 }
+    let z = (mean - best) / sd
+    let below = 0.5 * std.f64.erfc(-z / 2.0f64.sqrt())
+    (mean - best) * below + sd * (-0.5 * z * z).exp() / (2.0 * std.f64.PI).sqrt()
+}
+
+priv fn grid(i: u64) -> f64 { i.to_f64() / (SIDE - 1).to_f64() }
+
+priv fn fit(x: [f64], y: [f64], exact: bool) -> Fit needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let d = lagp.Range.of_lengthscale(x, 2)
+    let g = if exact { lagp.Range { start: JITTER, min: JITTER, max: JITTER } } else { lagp.Range.of_nugget(y) }
+    let gp = lagp.GpSep.new(x, y, [d.start, d.start], g.start)?
+    gp.maximize(d, g)?
+    let best = y[0]
+    for v in y { best = std.f64.max(best, v) }
+    let cells = SIDE * SIDE
+    let out = Fit {
+        n: y.len(), d: [gp.lengthscale(0), gp.lengthscale(1)], g: gp.nugget(), llik: gp.llik(),
+        mean: Vec.with_capacity<f64>(cells), std: Vec.with_capacity<f64>(cells), ei: Vec.with_capacity<f64>(cells),
+    }
+    for c in 0..cells {
+        let (mean, var) = gp.predict([grid(c % SIDE), grid(c / SIDE)])
+        let sd = std.f64.max(var, 0.0).sqrt()
+        out.mean.push(mean)
+        out.std.push(sd)
+        out.ei.push(expected_improvement(mean, sd, best))
+    }
+    out
+}
+
+priv fn argmax(v: [f64]) -> u64 {
+    let at: u64 = 0
+    for i in 0..v.len() { if v[i] > v[at] { at = i } }
+    at
+}
+
+priv fn optimize(exact: bool) -> Run needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let x = [s.to_f64() / 7.0 for s in DESIGN]
+    let y = [yield_at(x[2 * i], x[2 * i + 1]) for i in 0..x.len() / 2]
+    let fits = Vec.with_capacity<Fit>(ROUNDS + 1)
+    let began = std.perf.now_ns()
+    for round in 0..ROUNDS + 1 {
+        let now = fit(x, y, exact)?
+        let next = argmax(now.ei)
+        fits.push(now)
+        if round == ROUNDS { break }
+        x.push(grid(next % SIDE))
+        x.push(grid(next / SIDE))
+        y.push(yield_at(grid(next % SIDE), grid(next / SIDE)))
+    }
+    Run { x: x, y: y, ms: (std.perf.now_ns() - began).to_f64() / 1.0e6, fits: fits }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let exact = args.len() == 2 && args[1] == "exact"
+        if args.len() != 1 && !exact {
+            std.sys.Stdio.eprintln("usage: chemical-yield OUT.json [exact]")
+            return 2
+        }
+        try {
+            let bytes = std.bytes.Bytes.with_capacity(1 << 20)
+            bytes.push_str(std.json.encode(optimize(exact)?))
+            std.sys.Fs.write(args[0], std.bytes.Bytes.into_vec(move bytes))?
+            0
+        } catch {
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot write $path")
+                1
+            }
+        }
+    }
+}

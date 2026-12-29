@@ -1,0 +1,135 @@
+namespace lagp.tuned
+
+/// Uniform points of the unit cube with `m` sides.
+priv fn uniform(mut rng: std.rand.Rng, n: u64, m: u64) -> Vec<f64> { [rng.unit() for _ in 0..n * m] }
+
+/// Two of the inputs matter, whatever `m` is.
+priv fn surface(x: [f64], m: u64) -> Vec<f64> { [100.0 + 5.0 * std.f64.sin(4.0 * x[i * m]) + 3.0 * x[i * m + 1] * x[i * m + 1] for i in 0..x.len() / m] }
+
+priv fn small() -> Plan {
+    Plan { opts: lagp.Options { method: .Nearest, end: 20, close: 40, lengthscale: .Fixed(1.0) }, sample: 150, tests: 100, every: 2, warp: false, warp_sample: 150 }
+}
+
+priv fn same(a: [Forecast], b: [Forecast]) -> bool {
+    if a.len() != b.len() { return false }
+    let ok = true
+    for i in 0..a.len() { ok = ok && a[i].mean == b[i].mean }
+    ok
+}
+
+/// The predictions of a map built from scratch under the tuning `t` ended with.
+priv fn from_scratch(t: Tuned) -> Vec<f64> needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let scaled = t.tuning.scaled(t.xx)
+    let base = t.tuning.base(scaled)
+    let said = lagp.predict(t.tuning.data(t.x, t.z)?, scaled, t.tuning.opts)?
+    [t.tuning.mean + t.tuning.sd * (base[i] + said[i].mean) for i in 0..said.len()]
+}
+
+test "a tuning tells the inputs that matter from those that do not" {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(1)
+        let x = uniform(mut rng, 300, 6)
+        let t = Tuned.new(x, surface(x, 6), uniform(mut rng, 10, 6), 6, small())?
+        for k in 2..6 { assert t.tuning.roots[k] > 3.0 * t.tuning.roots[0] && t.tuning.roots[k] > 3.0 * t.tuning.roots[1] }
+    }
+}
+
+test "within a tuning, arrivals give the map built from scratch, bit for bit, with a trend or without" {
+    provide { std.tasks.PoolTasks } {
+        for trend in [false, true] {
+            let rng = std.rand.seeded(2)
+            let x = uniform(mut rng, 400, 4)
+            let z = surface(x, 4)
+            let plan = small()
+            plan.trend = trend
+            let t = Tuned.new(x[0..800], z[0..200], uniform(mut rng, 30, 4), 4, plan)?
+            assert t.tuning.trend.is_some() == trend
+            for (at, to) in [(200u64, 201u64), (201u64, 250u64), (250u64, 400u64)] {
+                let _ = t.add(x[at * 4..to * 4], z[at..to])?
+                assert [f.mean for f in t.forecasts()] == from_scratch(t)?
+            }
+        }
+    }
+}
+
+/// A wave along the first input that is ten times faster past the middle.
+priv fn uneven(x: [f64], m: u64) -> Vec<f64> {
+    [std.f64.sin(if x[i * m] < 0.5 { 3.0 * x[i * m] } else { 1.5 + 30.0 * (x[i * m] - 0.5) }) + 0.3 * x[i * m + 1] for i in 0..x.len() / m]
+}
+
+test "a warp is kept where the surface is uneven, and arrivals still give the map built from scratch" {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(6)
+        let x = uniform(mut rng, 400, 2)
+        let z = uneven(x, 2)
+        let plan = small()
+        plan.warp = true
+        let t = Tuned.new(x[0..600], z[0..300], uniform(mut rng, 30, 2), 2, plan)?
+        assert t.tuning.warp.is_some()
+        for (at, to) in [(300u64, 301u64), (301u64, 400u64)] {
+            let _ = t.add(x[at * 2..to * 2], z[at..to])?
+            assert [f.mean for f in t.forecasts()] == from_scratch(t)?
+        }
+    }
+}
+
+test "about 95% of new outputs fall inside the intervals" {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(3)
+        let x = uniform(mut rng, 1000, 4)
+        // Noise that the nugget does not know about, so that the standard errors alone are far too small.
+        let z = [v + 0.5 * rng.normal() for v in surface(x, 4)]
+        let xx = uniform(mut rng, 1000, 4)
+        let truth = [v + 0.5 * rng.normal() for v in surface(xx, 4)]
+        let t = Tuned.new(x[0..1600], z[0..400], xx, 4, small())?
+        let _ = t.add(x[1600..], z[400..])?
+        let held: u64 = 0
+        let said = t.forecasts()
+        for i in 0..said.len() { if said[i].low <= truth[i] && truth[i] <= said[i].high { held += 1 } }
+        assert held > 900 && held < 990
+    }
+}
+
+test "a map that is followed relearns as data double, and loses nothing on the way" {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(4)
+        let x = uniform(mut rng, 1000, 4)
+        let z = surface(x, 4)
+        let t = Tuned.new(x[0..400], z[0..100], uniform(mut rng, 30, 4), 4, small())?
+        let feed = std.sync.Channel.unbounded<Batch>()
+        defer std.sync.Channel.release(move feed)
+        for b in 0..90 {
+            let at = 100 + 10 * b
+            let _ = feed.send(Batch { rows: x[at * 4..(at + 10) * 4].to_vec(), z: z.slice(at, at + 10) })
+        }
+        std.sync.Channel.close(feed)
+        let on = std.sync.Mutex.new(t.view())
+        defer close(move on)
+        follow(mut t, feed, on)?
+        assert t.len() == 1000
+        assert t.x == x && t.z == z
+        assert t.tuning.learned_at >= 200
+        assert [f.mean for f in t.forecasts()] == from_scratch(t)?
+        let (n, learned_at, posted) = on.with { v => (v.n, v.learned_at, same(v.said, t.forecasts())) }
+        assert n == 1000 && learned_at == t.tuning.learned_at && posted
+    }
+}
+
+test "a lesson that fails leaves the old tuning standing" {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(5)
+        let x = uniform(mut rng, 100, 2)
+        let t = Tuned.new(x, surface(x, 2), uniform(mut rng, 5, 2), 2, small())?
+        // Under this plan nothing can be learned, but the map that stands does not depend on it.
+        t.plan.opts.nugget = -1.0
+        let feed = std.sync.Channel.unbounded<Batch>()
+        defer std.sync.Channel.release(move feed)
+        let more = uniform(mut rng, 150, 2)
+        let _ = feed.send(Batch { rows: more.clone(), z: surface(more, 2) })
+        std.sync.Channel.close(feed)
+        let on = std.sync.Mutex.new(t.view())
+        defer close(move on)
+        follow(mut t, feed, on)?
+        assert t.len() == 250 && t.tuning.learned_at == 100
+    }
+}

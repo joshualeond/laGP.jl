@@ -1,0 +1,187 @@
+/// Emulates the drag on the Hubble telescope from up to 990,000 simulator runs, the way Gramacy's papers do:
+/// a separable GP on a small subset finds how much each input matters, the inputs are rescaled by that, and
+/// a local isotropic GP predicts each test run.
+///
+///     satdrag DIR [N...]         DIR holds what `tools/satdrag.R prepare` wrote; N are training sizes to try
+///     satdrag DIR job TO PART    writes the largest fit as a job for `lagp-cluster`, PART test runs at a time
+namespace lagp.tools.satdrag
+
+/// Umag, Ts, Ta, alphan, sigmat, theta, phi and panang, each scaled to `[0, 1]`.
+const M: u64 = 8
+/// Training runs the global fit sees. They are in random order, so the first ones are a random subset.
+priv const SUBSET: u64 = 1000
+priv const SIZES: [u64; 5] = [10_000, 50_000, 100_000, 316_000, 990_000]
+/// The 95% quantile of a Gamma(3/2, 1): `darg` in R sets its prior so that `max` sits there.
+const Q95: f64 = 3.907_363_951_698_592
+/// The pool `alc-near` picks from. With R's 1050, ALC reaches twice as far as the 50 nearest points, and predicts worse
+/// for it; 100 did best on training runs held back from the largest fit.
+priv const NEAR: u64 = 100
+/// Points along each side of the yaw and pitch slice.
+priv const SIDE: u64 = 72
+
+@derive(Copy)
+struct Usage {}
+
+/// One set of predictions and how it went. `rmspe` is in percent; `covered` is the share of 95% intervals that held.
+@derive(std.Json)
+struct Trial { n: u64, method: str, ms: f64, rmspe: f64, covered: f64 }
+
+@derive(std.Json)
+struct Report {
+    lengthscales: Vec<f64>, nugget: f64, global_steps: u64, global_ms: f64
+    start: f64, min: f64, max: f64, rate: f64, trials: Vec<Trial>
+}
+
+fn ms_since(began: u64) -> f64 { (std.perf.now_ns() - began).to_f64() / 1.0e6 }
+
+/// The mean and standard deviation of `z`.
+fn moments(z: [f64]) -> (f64, f64) requires z.len() > 1 {
+    let sum = 0.0
+    for v in z { sum += v }
+    let mean = sum / z.len().to_f64()
+    let squares = 0.0
+    for v in z { squares += (v - mean) * (v - mean) }
+    (mean, (squares / (z.len() - 1).to_f64()).sqrt())
+}
+
+/// Divides each column of `rows` by the root of its lengthscale, so that one lengthscale suits them all.
+priv fn rescale(mut rows: [f64], by: [f64]) requires by.len() == M {
+    for i in 0..rows.len() { rows[i] /= by[i % M] }
+}
+
+priv fn trial(name: str, truth: [f64], predicted: [lagp.Prediction], n: u64, mean: f64, sd: f64, ms: f64) -> Trial {
+    let squares = 0.0
+    let covered: u64 = 0
+    for i in 0..truth.len() {
+        let guess = mean + sd * predicted[i].mean
+        let miss = (guess - truth[i]) / truth[i]
+        squares += miss * miss
+        if (guess - truth[i]).abs() <= 1.96 * sd * predicted[i].var.sqrt() { covered += 1 }
+    }
+    let count = truth.len().to_f64()
+    Trial { n: n, method: name.clone(), ms: ms, rmspe: 100.0 * (squares / count).sqrt(), covered: covered.to_f64() / count }
+}
+
+/// The study's data with the inputs rescaled by the global fit, and what that fit said.
+struct Study { x: Vec<f64>, z: Vec<f64>, xx: Vec<f64>, roots: Vec<f64>, report: Report }
+
+fn prepare(dir: str) -> Study needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Usage, std.sys.IoError, lagp.linalg.NotPositiveDefinite } {
+    let x = lagp.read_f64s(std.path.join(dir, "x.bin"))?
+    let z = lagp.read_f64s(std.path.join(dir, "z.bin"))?
+    let xx = lagp.read_f64s(std.path.join(dir, "xx.bin"))?
+    if z.len() < SUBSET { fail Usage {} }
+
+    let began = std.perf.now_ns()
+    let (mid, spread) = moments(z[0..SUBSET])
+    let some = [(v - mid) / spread for v in z[0..SUBSET]]
+    let d = lagp.Range.of_lengthscale(x[0..SUBSET * M], M)
+    // A column that hardly matters needs more room than the largest distance.
+    let wide = lagp.Range { start: d.start, min: d.min, max: 100.0 * d.max }
+    let g = lagp.Range { start: 1.0e-4, min: lagp.TOL, max: 1.0 }
+    let gp = lagp.GpSep.new(x[0..SUBSET * M], some, Vec.filled<f64>(M, d.start), g.start)?
+    let steps = gp.maximize(wide, g)?
+    let lengthscales = [gp.lengthscale(k) for k in 0..M]
+    let roots = [v.sqrt() for v in lengthscales]
+    rescale(mut x, roots)
+    rescale(mut xx, roots)
+    let local = lagp.Range.of_lengthscale(x[0..SUBSET * M], M)
+    let report = Report {
+        lengthscales: lengthscales, nugget: gp.nugget(), global_steps: steps, global_ms: ms_since(began),
+        start: local.start, min: local.min, max: local.max, rate: Q95 / local.max, trials: Vec.new<Trial>(),
+    }
+    std.sys.Stdio.write_out("global fit: ${report.global_ms} ms, $steps steps\n")?
+    Study { x, z, xx, roots, report }
+}
+
+/// The settings called `name`: nn, alc or alc-near.
+fn Report.options(r: Report, name: str) -> lagp.Options {
+    let prior = lagp.Gamma { shape: 1.5, rate: r.rate }
+    lagp.Options {
+        method: if name == "nn" { .Nearest } else { .Alc },
+        close: if name == "alc-near" { NEAR } else { 1050 },
+        lengthscale: .Estimate { start: r.start, min: r.min, max: r.max, prior },
+    }
+}
+
+/// Writes the `alc-near` fit to every training run into `to`. Its answers are in standard deviations from the mean.
+priv fn export(dir: str, to: str, part: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Usage, std.sys.IoError, lagp.BadShape, lagp.linalg.NotPositiveDefinite, lagp.cluster.Taken } {
+    let s = prepare(dir)?
+    let (mean, sd) = moments(s.z)
+    let job = lagp.cluster.Job { m: M, n: s.z.len(), nn: s.xx.len() / M, part, opts: s.report.options("alc-near") }
+    lagp.cluster.create(to, job, s.x, [(v - mean) / sd for v in s.z], s.xx)?
+    std.sys.Stdio.write_out("${job.parts()} parts in $to\n")?
+}
+
+priv fn run(dir: str, sizes: [u64]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Usage, std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let Study { x, z, xx, roots, report } = prepare(dir)?
+    let zz = lagp.read_f64s(std.path.join(dir, "zz.bin"))?
+    for n in sizes { if n < SUBSET || n > z.len() { fail Usage {} } }
+
+    for n in sizes {
+        let (mean, sd) = moments(z[0..n])
+        let data = lagp.Data.from_rows(x[0..n * M], M, [(v - mean) / sd for v in z[0..n]])?
+        for name in ["nn", "alc", "alc-near"] {
+            let opts = report.options(name)
+            let from = std.perf.now_ns()
+            let all = lagp.predict(data, xx, opts)?
+            let t = trial(name, zz, all, n, mean, sd, ms_since(from))
+            std.sys.Stdio.write_out("$n $name: ${t.ms} ms, rmspe ${t.rmspe}%, covered ${t.covered}\n")?
+            report.trials.push(t)
+            lagp.write_f64s(std.path.join(dir, "mean-$n-$name.bin"), [mean + sd * p.mean for p in all])?
+            if name == "nn" && n == SIZES[4] {
+                // Drag against yaw and pitch, with every other input at the middle of its range.
+                let slice = Vec.filled<f64>(SIDE * SIDE * M, 0.5)
+                for c in 0..SIDE * SIDE {
+                    slice[c * M + 5] = (c % SIDE).to_f64() / (SIDE - 1).to_f64()
+                    slice[c * M + 6] = (c / SIDE).to_f64() / (SIDE - 1).to_f64()
+                }
+                rescale(mut slice, roots)
+                let surface = lagp.predict(data, slice, opts)?
+                lagp.write_f64s(std.path.join(dir, "surface.bin"), [mean + sd * p.mean for p in surface])?
+            }
+        }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    bytes.push_str(std.json.encode(report))
+    std.sys.Fs.write(std.path.join(dir, "report.json"), std.bytes.Bytes.into_vec(move bytes))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            if args.len() == 0 { fail Usage {} }
+            if args.len() == 4 && args[1] == "job" {
+                export(args[0], args[2], std.num.parse_u64(args[3])?)?
+                return 0
+            }
+            let asked = [std.num.parse_u64(a)? for a in args[1..]]
+            if asked.len() == 0 { run(args[0], SIZES)? } else { run(args[0], asked)? }
+            0
+        } catch {
+            Usage {} | std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("usage: satdrag DIR [N...], with each N from $SUBSET to the training runs in DIR, or satdrag DIR job TO PART")
+                2
+            }
+            lagp.cluster.Taken {} => {
+                std.sys.Stdio.eprintln("there is a job there already")
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $path")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            lagp.BadShape { .. } | lagp.BadDesign { .. } => {
+                std.sys.Stdio.eprintln("the files in DIR do not fit together")
+                1
+            }
+        }
+    }
+}

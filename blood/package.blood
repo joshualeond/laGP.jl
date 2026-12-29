@@ -1,0 +1,6 @@
+Package {
+    name: "lagp"
+    version: "0.1.0"
+    toolchain: "0.0.24"
+    entry: "lagp.tools.bench.main"
+}

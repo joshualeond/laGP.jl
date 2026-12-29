@@ -1,0 +1,128 @@
+/// Predictions that stay current while observations keep arriving, which laGP has no way to do.
+///
+/// A location's prediction depends only on the points its design is chosen from: the `end` nearest, or the `close`
+/// nearest under ALC. So [[Live]] remembers those for every location. An arrival costs one distance to each location, and a
+/// refit only where it is among the nearest. If arrivals are spread like the `n` points before them, a location is
+/// refitted with probability `end / n` (or `close / n`), whatever the number of inputs.
+///
+/// The answers are those of [[predict]] on all the data so far, to the last bit. The options stay as they were given: to rescale
+/// the inputs or to move the start or the bounds of the lengthscale, build a new `Live`.
+namespace lagp
+
+/// One location: the points its design is chosen from, nearest first, and what they led to.
+priv struct Place {
+    near: Vec<Near>
+    /// Points have arrived in `near` since `said` was fitted.
+    stale: bool
+    said: Prediction
+}
+
+/// What one call to [[Live.add]] changed.
+@derive(Copy, Eq, Show)
+pub struct Change { pub added: u64, pub refitted: u64 }
+
+/// Predictions at fixed locations from growing data.
+pub struct Live {
+    pub data: Data
+    priv opts: Options
+    /// The locations twice: one after another for the fits, and by dimension for the distances.
+    priv xx: Vec<f64>
+    priv at: Data
+    priv places: Vec<Place>
+}
+
+/// Predicts at every location in `xx` from `data`, as [[predict]] does, and remembers what later arrivals need.
+pub fn Live.new(move data: Data, xx: [f64], opts: Options) -> Live
+    needs { std.tasks.Tasks } fails { BadShape, BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = data.m
+    if m == 0 || xx.len() % m != 0 { fail BadShape { want: m, got: xx.len() } }
+    opts.check(data.n)?
+    let nn = xx.len() / m
+    let none = Prediction { mean: 0.0, var: 0.0, llik: 0.0, d: 0.0, steps: 0 }
+    let places = [Place { near: Vec.new<Near>(), stale: true, said: none } for _ in 0..nn]
+    let chunk = share(nn)
+    std.tasks.par_for_chunks_mut(mut places, chunk) { c, mut some =>
+        let local = Local.new(data, opts)
+        for i in 0..some.len() {
+            let r = (c * chunk + i) * m
+            local.search.gather(data, xx[r..r + m], opts.pool())
+            some[i].near = local.search.near.clone()
+        }
+    }
+    let live = Live { data, opts: opts.clone(), xx: xx.to_vec(), at: Data.from_rows(xx, m, Vec.filled<f64>(nn, 0.0))?, places }
+    let _ = live.refit()?
+    live
+}
+
+/// Adds the observations `rows` (one after another, `m` coordinates each) with outputs `z`, and brings every prediction up to date.
+///
+/// If a covariance will not factor, the observations are in all the same, and the next call tries those locations again.
+pub fn Live.add(mut live: Live, rows: [f64], z: [f64]) -> Change
+    needs { std.tasks.Tasks } fails { BadShape, lagp.linalg.NotPositiveDefinite } {
+    let m = live.data.m
+    if rows.len() != z.len() * m { fail BadShape { want: z.len() * m, got: rows.len() } }
+    let first = live.data.n
+    for r in 0..z.len() { live.data.push(rows[r * m..(r + 1) * m], z[r])? }
+    let pool = live.opts.pool()
+    let nn = live.places.len()
+    // Few distances are done before another thread would have woken up.
+    let chunk = if nn * z.len() < WORTH_SHARING { std.num.max(nn, 1) } else { share(nn) }
+    let at = live.at
+    std.tasks.par_for_chunks_mut(mut live.places, chunk) { c, mut some =>
+        let from = c * chunk
+        let dist = Vec.filled<f64>(some.len(), 0.0)
+        for r in 0..z.len() {
+            std.slice.fill(mut dist, 0.0)
+            for k in 0..m { lagp.simd.add_sq_diff(at.column(k)[from..from + some.len()], rows[r * m + k], mut dist) }
+            for i in 0..some.len() {
+                // An arrival is later than all the rest, so where it ties with the furthest it stays out.
+                if dist[i] < some[i].near[pool - 1].dist {
+                    some[i].near.insert_top_k(Near { dist: dist[i], id: first + r }, pool) { a, b => a.before(b) }
+                    some[i].stale = true
+                }
+            }
+        }
+    }
+    Change { added: z.len(), refitted: live.refit()? }
+}
+
+/// The coordinates of location `i`.
+pub fn Live.location(live: Live, i: u64) -> [f64] { live.xx[i * live.data.m..(i + 1) * live.data.m] }
+
+/// The current predictions, in the order of the locations.
+pub fn Live.predictions(live: Live) -> Vec<Prediction> { [p.said for p in live.places] }
+
+/// How many distances are worth more than one thread.
+priv const WORTH_SHARING: u64 = 200_000
+
+/// How many of `n` locations a task takes at a time.
+fn share(n: u64) -> u64 needs { std.tasks.Tasks } { std.num.max(BATCH, n / (8 * std.tasks.Tasks.width()) + 1) }
+
+/// Fits every stale location again, and answers how many there were.
+priv fn Live.refit(mut live: Live) -> u64 needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let due = [i for i in 0..live.places.len() if live.places[i].stale]
+    if due.len() == 0 { return 0 }
+    let m = live.data.m
+    let fits = Vec.filled<Result<Prediction, lagp.linalg.NotPositiveDefinite>>(due.len(), .Err(lagp.linalg.NotPositiveDefinite { pivot: 0 }))
+    let chunk = if due.len() < 8 * BATCH { 1 } else { share(due.len()) }
+    std.tasks.par_for_chunks_mut(mut fits, chunk) { c, mut some =>
+        let local = Local.new(live.data, live.opts)
+        for i in 0..some.len() {
+            let p = due[c * chunk + i]
+            local.search.recall(live.places[p].near)
+            some[i] = try local.conclude(live.data, live.xx[p * m..(p + 1) * m])
+        }
+    }
+    let failed: Option<lagp.linalg.NotPositiveDefinite> = .None
+    for i in 0..due.len() {
+        match fits[i] {
+            .Ok(said) => {
+                live.places[due[i]].said = said
+                live.places[due[i]].stale = false
+            }
+            .Err(e) => { failed = .Some(e) }
+        }
+    }
+    if failed is .Some(e) { fail e }
+    due.len()
+}

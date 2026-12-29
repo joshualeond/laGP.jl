@@ -1,0 +1,96 @@
+/// [[lagp.linalg]]'s factor and inverse for matrices of hundreds of rows, spread over the task pool.
+///
+/// Both work through blocks of rows. A block is finished on one thread, and every row below it is then brought up to
+/// date in parallel. Each task owns whole rows and does the same arithmetic wherever it runs, so the answers do not
+/// depend on how many threads there are.
+namespace lagp.dense
+
+/// Rows finished at a time: enough to make the parallel part most of the work, few enough to sit in cache.
+priv const BLOCK: u64 = 64
+/// Rows a task takes at a time. Rows differ in length and cores in speed, so tasks are small and get stolen.
+pub const ROWS: u64 = 16
+
+/// Overwrites the upper triangle of `a` with `U`, where `U' U = a`. The strict lower triangle is left undefined.
+pub fn cholesky(mut a: [f64], n: u64) needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } requires a.len() == n * n {
+    let row = Vec.filled<f64>(n, 0.0)
+    // The block just finished, which every task below it reads.
+    let block = Vec.filled<f64>(BLOCK * n, 0.0)
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + BLOCK, n)
+        for j in from..to {
+            let coef: [f64; 64] = [0.0; 64]
+            for k in from..j { coef[k - from] = -a[k * n + j] }
+            std.slice.copy_from(mut row[j..n], a[j * n + j..(j + 1) * n])
+            lagp.simd.add_rows(coef[0..j - from], a[from * n + j..], n, mut row[j..n])
+            if !(row[j] > 0.0) { fail lagp.linalg.NotPositiveDefinite { pivot: j } }
+            let inv = 1.0 / row[j].sqrt()
+            for i in j..n { a[j * n + i] = row[i] * inv }
+        }
+        if to == n { break }
+        std.slice.copy_from(mut block[0..(to - from) * n], a[from * n..to * n])
+        std.tasks.par_for_chunks_mut(mut a[to * n..], ROWS * n) { at, mut rows =>
+            for r in 0..rows.len() / n {
+                let i = to + at * ROWS + r
+                let coef: [f64; 64] = [0.0; 64]
+                for k in 0..to - from { coef[k] = -block[k * n + i] }
+                lagp.simd.add_rows(coef[0..to - from], block[i..], n, mut rows[r * n + i..(r + 1) * n])
+            }
+        }
+        from = to
+    }
+}
+
+/// Writes `(U' U)^-1` to `out`, both triangles, for a factor from [[cholesky]], using `w` as scratch.
+pub fn invert(u: [f64], n: u64, mut w: [f64], mut out: [f64]) needs { std.tasks.Tasks }
+    requires u.len() == n * n && w.len() == n * n && out.len() == n * n {
+    // `W = U'^-1`, row by row as in `lagp.linalg.invert`.
+    std.slice.fill(mut w, 0.0)
+    let row = Vec.filled<f64>(n, 0.0)
+    // The block just finished, which every task below it reads.
+    let block = Vec.filled<f64>(BLOCK * n, 0.0)
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + BLOCK, n)
+        for i in from..to {
+            let coef: [f64; 64] = [0.0; 64]
+            for k in from..i { coef[k - from] = -u[k * n + i] }
+            std.slice.copy_from(mut row[0..i], w[i * n..i * n + i])
+            lagp.simd.add_rows(coef[0..i - from], w[from * n..], n, mut row[0..i])
+            let inv = 1.0 / u[i * n + i]
+            for j in 0..i { w[i * n + j] = row[j] * inv }
+            w[i * n + i] = inv
+        }
+        if to == n { break }
+        std.slice.copy_from(mut block[0..(to - from) * n], w[from * n..to * n])
+        std.tasks.par_for_chunks_mut(mut w[to * n..], ROWS * n) { at, mut rows =>
+            for r in 0..rows.len() / n {
+                let i = to + at * ROWS + r
+                let coef: [f64; 64] = [0.0; 64]
+                for k in 0..to - from { coef[k] = -u[(from + k) * n + i] }
+                lagp.simd.add_rows(coef[0..to - from], block, n, mut rows[r * n..r * n + to])
+            }
+        }
+        from = to
+    }
+    // The inverse is `W' W`, and column `i` of `W` is zero above row `i`.
+    std.tasks.par_for_chunks_mut(mut out, ROWS * n) { at, mut rows =>
+        let first = at * ROWS
+        std.slice.fill(mut rows, 0.0)
+        // One block of `W` serves every row of the chunk before the next is read.
+        let k = first
+        while k < n {
+            let end = std.num.min(k + BLOCK, n)
+            for r in 0..rows.len() / n {
+                let i = first + r
+                let top = std.num.max(k, i)
+                if top >= end { continue }
+                let coef: [f64; 64] = [0.0; 64]
+                for q in top..end { coef[q - top] = w[q * n + i] }
+                lagp.simd.add_rows(coef[0..end - top], w[top * n..], n, mut rows[r * n..r * n + i + 1])
+            }
+            k = end
+        }
+    }
+    for i in 0..n { for j in 0..i { out[j * n + i] = out[i * n + j] } }
+}

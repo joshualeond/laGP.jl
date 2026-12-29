@@ -1,0 +1,163 @@
+/// What survives as the number of inputs grows: the cheap updates of [[lagp.Live]], and choosing the next run.
+///
+///     dims update | choose
+///
+/// The surfaces are made up and the inputs uniform, so every run can be had exactly where it is wanted.
+namespace lagp.tools.dims
+
+priv const INPUTS: [u64; 5] = [2, 4, 8, 16, 32]
+/// Places to predict at.
+priv const PLACES: u64 = 2000
+/// `choose` grows from `START` runs to `STOP`, `ROUND` at a time out of `CANDIDATES` fresh ones.
+priv const START: u64 = 1000
+priv const STOP: u64 = 6000
+priv const ROUND: u64 = 200
+priv const CANDIDATES: u64 = 1000
+priv const REPEATS: u64 = 5
+/// `update` adds `SINGLES` runs to `LARGE`, one at a time.
+priv const LARGE: u64 = 100_000
+priv const SINGLES: u64 = 500
+
+@derive(Copy, Eq, Show)
+enum Surface {
+    /// Every input matters as much, and the surface is as lively everywhere.
+    Even
+    /// Each input matters half as much as the one before.
+    Fading
+    /// Two flat levels with a steep front between them that depends on all inputs. One side holds about a sixth of the space.
+    Front
+}
+
+fn Surface.at(f: Surface, x: [f64]) -> f64 {
+    let sum = 0.0
+    let size = 1.0
+    match f {
+        .Even => {
+            for k in 0..x.len() { sum += std.f64.sin(4.0 * x[k] + 2.0 * x[(k + 1) % x.len()]) }
+            sum
+        }
+        .Fading => {
+            for k in 0..x.len() {
+                sum += size * std.f64.sin(4.0 * x[k] + 2.0 * x[(k + 1) % x.len()])
+                size /= 2.0
+            }
+            sum
+        }
+        .Front => {
+            for v in x { sum += v - 0.5 }
+            std.f64.tanh(8.0 * (sum / (x.len().to_f64() / 12.0).sqrt() - 1.0))
+        }
+    }
+}
+
+fn uniform(mut rng: std.rand.Rng, n: u64) -> Vec<f64> { [rng.unit() for _ in 0..n] }
+
+fn outputs(f: Surface, x: [f64], m: u64) -> Vec<f64> { [f.at(x[i * m..(i + 1) * m]) for i in 0..x.len() / m] }
+
+/// NN with laGP's default range and prior for the lengthscale.
+priv fn options(x: [f64], m: u64) -> lagp.Options {
+    let r = lagp.Range.of_lengthscale(x[0..START * m], m)
+    let prior = lagp.Gamma { shape: 1.5, rate: lagp.tools.satdrag.Q95 / r.max }
+    lagp.Options { method: .Nearest, close: START, lengthscale: .Estimate { start: r.start, min: r.min, max: r.max, prior } }
+}
+
+/// The root mean squared error, in percent of the standard deviation of the truth: 100 is no better than guessing the mean.
+priv fn error(all: [lagp.Prediction], truth: [f64], mean: f64, sd: f64) -> f64 {
+    let squares = 0.0
+    for i in 0..truth.len() {
+        let miss = mean + sd * all[i].mean - truth[i]
+        squares += miss * miss
+    }
+    let (_, spread) = lagp.tools.satdrag.moments(truth)
+    100.0 * (squares / truth.len().to_f64()).sqrt() / spread
+}
+
+/// The error after `STOP` runs, taken as they come or, with `choosy`, each round's least certain.
+priv fn grow(f: Surface, m: u64, seed: u64, choosy: bool) -> f64 needs { std.tasks.Tasks }
+    fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let rng = std.rand.seeded(seed)
+    let places = uniform(mut rng, PLACES * m)
+    let x = uniform(mut rng, START * m)
+    let opts = options(x, m)
+    let raw = outputs(f, x, m)
+    let (mean, sd) = lagp.tools.satdrag.moments(raw)
+    let data = lagp.Data.from_rows(x, m, [(v - mean) / sd for v in raw])?
+    while data.n < STOP {
+        let fresh = uniform(mut rng, CANDIDATES * m)
+        let order = [i for i in 0..CANDIDATES]
+        if choosy {
+            let doubt = [p.var for p in lagp.predict(data, fresh, opts)?]
+            order.sort_by { a, b => doubt[b].cmp(doubt[a]) }
+        }
+        for i in order[0..ROUND] {
+            let row = fresh[i * m..(i + 1) * m]
+            data.push(row, (f.at(row) - mean) / sd)?
+        }
+    }
+    error(lagp.predict(data, places, opts)?, outputs(f, places, m), mean, sd)
+}
+
+priv fn choose() needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    for f in [Surface.Even, .Fading, .Front] {
+        for m in INPUTS {
+            let (plain, chosen) = (0.0f64, 0.0f64)
+            let wins: u64 = 0
+            for seed in 0..REPEATS {
+                let a = grow(f, m, seed + 1, false)?
+                let b = grow(f, m, seed + 1, true)?
+                plain += a / REPEATS.to_f64()
+                chosen += b / REPEATS.to_f64()
+                if b < a { wins += 1 }
+            }
+            std.sys.Stdio.write_out("$f, $m inputs: random $plain%, chosen $chosen%, change ${100.0 * (chosen / plain - 1.0)}%, $wins of $REPEATS better\n")?
+        }
+    }
+}
+
+priv fn update() needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    for m in INPUTS {
+        let rng = std.rand.seeded(m)
+        let x = uniform(mut rng, (LARGE + 1 + SINGLES) * m)
+        let places = uniform(mut rng, PLACES * m)
+        let z = outputs(.Even, x, m)
+        let opts = options(x, m)
+        let live = lagp.Live.new(lagp.Data.from_rows(x[0..LARGE * m], m, z.slice(0, LARGE))?, places, opts)?
+        // The first arrival makes room for the rest.
+        let _ = live.add(x[LARGE * m..(LARGE + 1) * m], z[LARGE..LARGE + 1])?
+        let refits: u64 = 0
+        let from = std.perf.now_ns()
+        for r in LARGE + 1..LARGE + 1 + SINGLES { refits += live.add(x[r * m..(r + 1) * m], z[r..r + 1])?.refitted }
+        let each = lagp.tools.satdrag.ms_since(from) / SINGLES.to_f64()
+        let from = std.perf.now_ns()
+        let _ = lagp.predict(live.data, places, opts)?
+        let over = lagp.tools.satdrag.ms_since(from)
+        std.sys.Stdio.write_out("$m inputs: $each ms an arrival, ${refits.to_f64() / SINGLES.to_f64()} refits; starting over $over ms, ${over / each}x\n")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "update" { update()?; return 0 }
+            if args.len() == 1 && args[0] == "choose" { choose()?; return 0 }
+            std.sys.Stdio.eprintln("usage: dims update|choose")
+            2
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot write $path")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            lagp.BadShape { .. } | lagp.BadDesign { .. } => {
+                std.sys.Stdio.eprintln("the sizes do not fit together")
+                1
+            }
+        }
+    }
+}

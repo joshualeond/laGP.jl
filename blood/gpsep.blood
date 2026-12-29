@@ -1,0 +1,341 @@
+namespace lagp
+
+/// An inverse-gamma prior, given by its shape and scale.
+@derive(Copy)
+priv struct InverseGamma { shape: f64, scale: f64 }
+
+/// The prior laGP.jl puts on a parameter searched in `(min, max)`: shape 3/2, median near `sqrt(min max)`.
+priv fn InverseGamma.over(r: Range) -> InverseGamma {
+    InverseGamma { shape: 1.5, scale: (r.min * r.max).sqrt() * (1.5 + 1.0 / 3.0) }
+}
+
+/// The log density up to a constant, and its derivative.
+priv fn InverseGamma.log_density(p: InverseGamma, x: f64) -> (f64, f64) {
+    (-(p.shape + 1.0) * x.ln() - p.scale / x, -(p.shape + 1.0) / x + p.scale / (x * x))
+}
+
+/// Where a search for a parameter starts and what bounds it.
+@derive(Copy)
+pub struct Range { pub start: f64, pub min: f64, pub max: f64 }
+
+/// The lengthscale range `darg` suggests for `m`-column rows `x`, from their pairwise squared distances.
+pub fn Range.of_lengthscale(x: [f64], m: u64) -> Range requires m > 0 && x.len() >= 2 * m && x.len() % m == 0 {
+    let n = x.len() / m
+    let sq = Vec.with_capacity<f64>(n * (n - 1) / 2)
+    for i in 0..n {
+        for j in 0..i {
+            let sum = 0.0
+            for k in 0..m {
+                let gap = x[i * m + k] - x[j * m + k]
+                sum += gap * gap
+            }
+            if sum > 0.0 { sq.push(sum) }
+        }
+    }
+    std.slice.sort_f64(mut sq)
+    Range { start: quantile(sq, 0.1), min: std.f64.max(sq[0] / 2.0, TOL), max: sq[sq.len() - 1] }
+}
+
+/// The nugget range `garg` suggests for responses `z`, from their squared residuals.
+pub fn Range.of_nugget(z: [f64]) -> Range requires z.len() > 0 {
+    let mean = 0.0
+    for v in z { mean += v }
+    mean = mean / z.len().to_f64()
+    let sq = [(v - mean) * (v - mean) for v in z]
+    std.slice.sort_f64(mut sq)
+    Range { start: quantile(sq, 0.025), min: TOL, max: sq[sq.len() - 1] }
+}
+
+/// R's default (type 7) quantile of sorted values.
+priv fn quantile(sorted: [f64], p: f64) -> f64 requires sorted.len() > 0 {
+    let at = (sorted.len() - 1).to_f64() * p
+    let lo = at.to_u64()
+    if lo + 1 >= sorted.len() { return sorted[sorted.len() - 1] }
+    sorted[lo] + (at - lo.to_f64()) * (sorted[lo + 1] - sorted[lo])
+}
+
+/// A GP on every point it is given, with a lengthscale per column: `exp(-sum((x_k - y_k)^2 / d_k))`.
+///
+/// Fitting spreads each covariance over the task pool. The answers do not depend on the number of threads.
+pub struct GpSep {
+    priv m: u64
+    priv x: Vec<f64>
+    priv z: Vec<f64>
+    /// The lengthscales, then the nugget.
+    priv theta: Vec<f64>
+    priv phi: f64 = 0.0
+    priv log_det: f64 = 0.0
+    /// `x` by column, each divided by the root of its lengthscale.
+    priv cols: Vec<f64>
+    /// The correlations without the nugget (upper triangle), and with it their inverse; `ki_z` is `K^-1 z`.
+    priv k: Vec<f64>
+    priv ki: Vec<f64>
+    priv ki_z: Vec<f64>
+    priv chol: Vec<f64>
+    priv scratch: Vec<f64>
+    priv row: Vec<f64>
+}
+
+/// Fits rows `x` and responses `z` under lengthscales `d`, one per column, and `nugget`.
+pub fn GpSep.new(x: [f64], z: [f64], d: [f64], nugget: f64) -> GpSep needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite }
+    requires d.len() > 0 && x.len() == z.len() * d.len() {
+    let n = z.len()
+    let square = Vec.filled<f64>(n * n, 0.0)
+    let line = Vec.filled<f64>(n, 0.0)
+    let theta = [v for v in d]
+    theta.push(nugget)
+    let gp = GpSep {
+        m: d.len(), x: [v for v in x], z: [v for v in z], theta: theta,
+        cols: Vec.filled<f64>(x.len(), 0.0), k: square.clone(), ki: square.clone(), chol: square.clone(), scratch: square,
+        ki_z: line.clone(), row: line,
+    }
+    gp.refit()?
+    gp
+}
+
+/// The lengthscale of column `k`.
+pub fn GpSep.lengthscale(gp: GpSep, k: u64) -> f64 requires k < gp.m { gp.theta[k] }
+
+pub fn GpSep.nugget(gp: GpSep) -> f64 { gp.theta[gp.m] }
+
+/// Brings everything derived from `theta` up to date.
+priv fn GpSep.refit(mut gp: GpSep) needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let n = gp.z.len()
+    for k in 0..gp.m {
+        let shrink = 1.0 / gp.theta[k].sqrt()
+        for i in 0..n { gp.cols[k * n + i] = shrink * gp.x[i * gp.m + k] }
+    }
+    let m = gp.m
+    let cols = gp.cols[..]
+    std.tasks.par_for_chunks_mut(mut gp.k, lagp.dense.ROWS * n) { at, mut rows =>
+        for r in 0..rows.len() / n {
+            let i = at * lagp.dense.ROWS + r
+            let from = r * n + i
+            let to = (r + 1) * n
+            std.slice.fill(mut rows[from..to], 0.0)
+            for k in 0..m { lagp.simd.add_sq_diff(cols[k * n + i..(k + 1) * n], cols[k * n + i], mut rows[from..to]) }
+            lagp.simd.correlate(mut rows[from..to], 1.0)
+        }
+    }
+    std.slice.copy_from(mut gp.chol, gp.k)
+    for i in 0..n { gp.chol[i * n + i] += gp.theta[gp.m] }
+    lagp.dense.cholesky(mut gp.chol, n)?
+    gp.log_det = lagp.linalg.log_det(gp.chol, n)
+    lagp.dense.invert(gp.chol, n, mut gp.scratch, mut gp.ki)
+    lagp.linalg.mul_vec(gp.ki, n, gp.z, mut gp.ki_z)
+    gp.phi = lagp.simd.dot(gp.z, gp.ki_z)
+}
+
+/// `exp(-sum((a_k - b_k)^2 / d_k))`, reading as many of `d` as there are coordinates.
+priv fn correlation(a: [f64], b: [f64], d: [f64]) -> f64 requires a.len() == b.len() && a.len() <= d.len() {
+    let sum = 0.0
+    for k in 0..a.len() { sum += (a[k] - b[k]) * (a[k] - b[k]) / d[k] }
+    (-sum).exp()
+}
+
+/// The concentrated log likelihood, up to a constant.
+pub fn GpSep.llik(gp: GpSep) -> f64 {
+    -0.5 * (gp.z.len().to_f64() * (0.5 * gp.phi).ln() + gp.log_det)
+}
+
+/// Writes the derivatives of [[GpSep.llik]] by each lengthscale and then the nugget.
+pub fn GpSep.gradient(gp: GpSep, mut out: [f64]) needs { std.tasks.Tasks } requires out.len() == gp.m + 1 {
+    let n = gp.z.len()
+    let weight = n.to_f64() / gp.phi
+    let firsts = [c * lagp.dense.ROWS for c in 0..(n + lagp.dense.ROWS - 1) / lagp.dense.ROWS]
+    // Adding the parts in row order keeps the sum the same however the rows were shared out.
+    let parts = std.tasks.par_map_dynamic(firsts, 1) { first => gp.gradient_of(first, std.num.min(first + lagp.dense.ROWS, n), weight) }
+    std.slice.fill(mut out, 0.0)
+    for part in parts { for k in 0..out.len() { out[k] += part[k] } }
+}
+
+/// What rows `from..to` of the covariance add to [[GpSep.gradient]].
+priv fn GpSep.gradient_of(gp: GpSep, from: u64, to: u64, weight: f64) -> Vec<f64> {
+    let n = gp.z.len()
+    let out = Vec.filled<f64>(gp.m + 1, 0.0)
+    let pull = Vec.filled<f64>(n, 0.0)
+    for i in from..to {
+        out[gp.m] += 0.5 * (weight * gp.ki_z[i] * gp.ki_z[i] - gp.ki[i * n + i])
+        // Each pair counts twice, which cancels the half.
+        for j in i + 1..n { pull[j] = (weight * gp.ki_z[i] * gp.ki_z[j] - gp.ki[i * n + j]) * gp.k[i * n + j] }
+        for k in 0..gp.m {
+            let col = gp.cols[k * n..(k + 1) * n]
+            let sum = 0.0
+            for j in i + 1..n { sum += pull[j] * (col[i] - col[j]) * (col[i] - col[j]) }
+            out[k] += sum / gp.theta[k]
+        }
+    }
+    out
+}
+
+/// Moves the design to `rows` and sets the nugget.
+fn GpSep.place(mut gp: GpSep, rows: [f64], nugget: f64) needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } requires rows.len() == gp.x.len() {
+    std.slice.copy_from(mut gp.x, rows)
+    gp.theta[gp.m] = nugget
+    gp.refit()?
+}
+
+/// The derivatives of [[GpSep.llik]] by every coordinate of the design, row by row, and by the nugget. Only for lengthscales of 1.
+fn GpSep.pulls(mut gp: GpSep) -> (Vec<f64>, f64) needs { std.tasks.Tasks } {
+    let (n, m) = (gp.z.len(), gp.m)
+    let weight = n.to_f64() / gp.phi
+    let (k, ki, ki_z, cols) = (gp.k[..], gp.ki[..], gp.ki_z[..], gp.cols[..])
+    // How hard each pair pulls together, in both triangles.
+    std.tasks.par_for_chunks_mut(mut gp.scratch, lagp.dense.ROWS * n) { at, mut rows =>
+        for r in 0..rows.len() / n {
+            let i = at * lagp.dense.ROWS + r
+            for j in i..n { rows[r * n + j] = (weight * ki_z[i] * ki_z[j] - ki[i * n + j]) * k[i * n + j] }
+        }
+    }
+    for i in 0..n { for j in 0..i { gp.scratch[i * n + j] = gp.scratch[j * n + i] } }
+    let pull = gp.scratch[..]
+    let out = Vec.filled<f64>(n * m, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, lagp.dense.ROWS * m) { at, mut some =>
+        for r in 0..some.len() / m {
+            let i = at * lagp.dense.ROWS + r
+            let row = pull[i * n..(i + 1) * n]
+            let sum = 0.0
+            for v in row { sum += v }
+            for c in 0..m { some[r * m + c] = 2.0 * (lagp.simd.dot(row, cols[c * n..(c + 1) * n]) - sum * cols[c * n + i]) }
+        }
+    }
+    let by_nugget = 0.0
+    for i in 0..n { by_nugget += 0.5 * (weight * ki_z[i] * ki_z[i] - ki[i * n + i]) }
+    (out, by_nugget)
+}
+
+/// The predictive mean and variance at `at`, without the degrees-of-freedom correction, as laGP.jl reports them.
+pub fn GpSep.predict(mut gp: GpSep, at: [f64]) -> (f64, f64) requires at.len() == gp.m {
+    let n = gp.z.len()
+    for i in 0..n { gp.row[i] = correlation(gp.x[i * gp.m..(i + 1) * gp.m], at, gp.theta) }
+    let scale = gp.phi / n.to_f64()
+    (lagp.simd.dot(gp.row, gp.ki_z), scale * (1.0 + gp.theta[gp.m] - quad(gp.ki, gp.row)))
+}
+
+/// Minus the log posterior at `at`, the logs of the parameters, with its gradient in `slope`.
+priv fn GpSep.cost(mut gp: GpSep, at: [f64], priors: [InverseGamma], mut slope: [f64]) -> f64 needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    for i in 0..at.len() { gp.theta[i] = at[i].exp() }
+    gp.refit()?
+    gp.gradient(mut slope)
+    let sum = gp.llik()
+    for i in 0..at.len() {
+        let (density, by_theta) = priors[i].log_density(gp.theta[i])
+        sum += density
+        slope[i] = -(slope[i] + by_theta) * gp.theta[i]
+    }
+    -sum
+}
+
+/// The most BFGS steps [[GpSep.maximize]] takes.
+priv const MAX_BFGS: u64 = 200
+
+/// Moves the lengthscales, all within `d`, and the nugget, within `nugget`, to a posterior mode.
+///
+/// Projected BFGS on the logs of the parameters, starting from their current values.
+pub fn GpSep.maximize(mut gp: GpSep, d: Range, nugget: Range) -> u64 needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let p = gp.m + 1
+    let ranges = [if i < gp.m { d } else { nugget } for i in 0..p]
+    let priors = [InverseGamma.over(r) for r in ranges]
+    let at = [std.f64.min(std.f64.max(gp.theta[i], ranges[i].min), ranges[i].max).ln() for i in 0..p]
+    let slope = Vec.filled<f64>(p, 0.0)
+    let cost = gp.cost(at, priors, mut slope)?
+    let curve = identity(p)
+    let next = at.clone()
+    let next_slope = slope.clone()
+    let dir = slope.clone()
+    let steps: u64 = 0
+    while steps < MAX_BFGS {
+        // A parameter held at its bound by the slope sits this step out.
+        let free = [!(slope[i] > 0.0 && at[i] <= ranges[i].min.ln() || slope[i] < 0.0 && at[i] >= ranges[i].max.ln()) for i in 0..p]
+        let steepest = 0.0
+        for i in 0..p { if free[i] { steepest = std.f64.max(steepest, slope[i].abs()) } }
+        if steepest < 1.0e-7 { break }
+        let descent = 0.0
+        for i in 0..p {
+            dir[i] = 0.0
+            if !free[i] { continue }
+            for j in 0..p { if free[j] { dir[i] -= curve[i * p + j] * slope[j] } }
+            descent += dir[i] * slope[i]
+        }
+        if descent >= 0.0 {
+            curve = identity(p)
+            for i in 0..p { dir[i] = if free[i] { -slope[i] } else { 0.0 } }
+        }
+        let size = if steps == 0 { std.f64.min(1.0, 1.0 / steepest) } else { 1.0 }
+        let moved = false
+        for _ in 0..40 {
+            let promised = 0.0
+            for i in 0..p {
+                next[i] = std.f64.min(std.f64.max(at[i] + size * dir[i], ranges[i].min.ln()), ranges[i].max.ln())
+                promised += slope[i] * (next[i] - at[i])
+            }
+            let trial = gp.cost(next, priors, mut next_slope)?
+            if trial <= cost + 1.0e-4 * promised && trial < cost {
+                moved = true
+                cost = trial
+                break
+            }
+            size *= 0.5
+        }
+        if !moved { break }
+        steps += 1
+        update_curve(mut curve, at, next, slope, next_slope)
+        std.slice.copy_from(mut at, next)
+        std.slice.copy_from(mut slope, next_slope)
+    }
+    // The last trial may have been a rejected one.
+    gp.cost(at, priors, mut slope)?
+    steps
+}
+
+fn identity(p: u64) -> Vec<f64> { [if i % (p + 1) == 0 { 1.0 } else { 0.0 } for i in 0..p * p] }
+
+/// The BFGS update of `h`, an inverse Hessian, after moving from `a` to `b`. Skipped where the cost curves down.
+fn update_curve(mut h: [f64], a: [f64], b: [f64], slope_a: [f64], slope_b: [f64]) {
+    let p = a.len()
+    let s = [b[i] - a[i] for i in 0..p]
+    let y = [slope_b[i] - slope_a[i] for i in 0..p]
+    let sy = lagp.simd.dot(s, y)
+    if sy <= 1.0e-12 { return }
+    let hy = Vec.filled<f64>(p, 0.0)
+    lagp.linalg.mul_vec(h, p, y, mut hy)
+    let gain = (1.0 + lagp.simd.dot(y, hy) / sy) / sy
+    for i in 0..p {
+        for j in 0..p { h[i * p + j] += gain * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / sy }
+    }
+}
+
+/// The mean of a [[GpSep]] on its own: all it takes to follow the overall shape of a surface.
+pub struct Trend {
+    priv m: u64
+    /// The roots of the lengthscales, the design by column with each column divided by its root, and `K^-1 z`.
+    priv roots: Vec<f64>
+    priv cols: Vec<f64>
+    priv weights: Vec<f64>
+}
+
+pub fn GpSep.trend(gp: GpSep) -> Trend {
+    Trend { m: gp.m, roots: [gp.theta[k].sqrt() for k in 0..gp.m], cols: gp.cols.clone(), weights: gp.ki_z.clone() }
+}
+
+/// The same trend in inputs that have been divided by the roots of its lengthscales.
+pub fn Trend.rescaled(t: Trend) -> Trend {
+    Trend { m: t.m, roots: Vec.filled<f64>(t.m, 1.0), cols: t.cols.clone(), weights: t.weights.clone() }
+}
+
+/// The trend at every row of `rows`.
+pub fn Trend.at(t: Trend, rows: [f64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let (m, n) = (t.m, t.weights.len())
+    let out = Vec.filled<f64>(rows.len() / m, 0.0)
+    let chunk = share(rows.len() / m)
+    std.tasks.par_for_chunks_mut(mut out, chunk) { c, mut some =>
+        let near = Vec.filled<f64>(n, 0.0)
+        for i in 0..some.len() {
+            std.slice.fill(mut near, 0.0)
+            for k in 0..m { lagp.simd.add_sq_diff(t.cols[k * n..(k + 1) * n], rows[(c * chunk + i) * m + k] / t.roots[k], mut near) }
+            lagp.simd.correlate(mut near, 1.0)
+            some[i] = lagp.simd.dot(near, t.weights)
+        }
+    }
+    out
+}

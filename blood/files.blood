@@ -1,0 +1,25 @@
+namespace lagp
+
+/// The little-endian `f64`s in the file at `path`.
+fn read_f64s(path: str) -> Vec<f64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    f64s_of(std.sys.Fs.read(path)?)
+}
+
+/// `count` of the `f64`s in the file at `path`, after the first `skip`.
+fn read_f64s_at(path: str, skip: u64, count: u64) -> Vec<f64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let bytes = try std.sys.Fs.read_exact_at(fd, skip * 8, count * 8)
+    std.sys.Fs.close(move fd)?
+    f64s_of(bytes?)
+}
+
+priv fn f64s_of(bytes: [u8]) -> Vec<f64> {
+    [std.f64.from_bits(std.bytes.load_u64_le(bytes, i * 8)) for i in 0..bytes.len() / 8]
+}
+
+/// Writes `all` as little-endian `f64`s, so that readers find either the whole file or none.
+fn write_f64s(path: str, all: [f64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(all.len() * 8)
+    for v in all { out.push_u64_le(v.to_bits()) }
+    std.sys.Fs.write_atomic(path, out)?
+}

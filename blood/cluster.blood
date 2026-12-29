@@ -1,0 +1,152 @@
+/// One large prediction job shared by many machines: `aGP.parallel()` in R, without a master.
+///
+/// A job is a directory every machine can reach. Its locations are cut into parts. Each worker reads the training
+/// data once, then claims a part, predicts it on all of its cores, saves it, and claims another. Creating a claim
+/// file is the only coordination, so workers may join late, run at any speed, or die.
+///
+///     job.json            the `Job`
+///     x.bin z.bin xx.bin  training inputs and outputs, and the locations: little-endian f64s, one row after another
+///     claims/RUN/         who took what, in the run named RUN
+///     parts/K.bin         finished predictions, `FIELDS` numbers each
+namespace lagp.cluster
+
+/// The numbers saved for each location: mean, var, llik, d and steps.
+pub const FIELDS: u64 = 5
+
+/// How often one run may try a part: once, and once more in case the first worker died.
+priv const ROUNDS: u64 = 2
+
+/// What every worker must agree on. `part` is how many locations are claimed at a time.
+@derive(std.Json)
+pub struct Job { pub m: u64, pub n: u64, pub nn: u64, pub part: u64, pub opts: lagp.Options }
+
+/// The directory already holds a job, whose finished parts would mix with the new one's.
+@derive(Copy, Eq, Show)
+pub struct Taken {}
+
+/// Some parts are not there yet.
+@derive(Copy, Eq, Show)
+pub struct Unfinished { pub missing: u64, pub parts: u64 }
+
+/// What one worker did. `repeats` counts parts it did because another worker's claim had come to nothing yet, and
+/// `failed` those with a location whose covariance would not factor.
+@derive(Copy, Eq, Show)
+pub struct Tally { pub done: u64 = 0, pub repeats: u64 = 0, pub failed: u64 = 0 }
+
+/// How many parts the job has.
+pub fn Job.parts(job: Job) -> u64 { (job.nn + job.part - 1) / job.part }
+
+priv fn part_path(dir: str, k: u64) -> str { std.path.join(dir, "parts/$k.bin") }
+
+/// How many locations part `k` has: `job.part`, except perhaps the last.
+priv fn Job.count(job: Job, k: u64) -> u64 { std.num.min(job.part, job.nn - k * job.part) }
+
+/// Whether part `k` is there, whole.
+priv fn Job.has(job: Job, dir: str, k: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.stat(part_path(dir, k))?.len == job.count(k) * FIELDS * 8 } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        _ => ?
+    }
+}
+
+/// Writes a job into `dir`. `job.json` goes last, so a worker never opens half a job.
+pub fn create(dir: str, job: Job, x: [f64], z: [f64], xx: [f64])
+    needs { std.sys.Fs } fails { std.sys.IoError, Taken, lagp.BadShape } {
+    if x.len() != job.n * job.m { fail lagp.BadShape { want: job.n * job.m, got: x.len() } }
+    if z.len() != job.n { fail lagp.BadShape { want: job.n, got: z.len() } }
+    if xx.len() != job.nn * job.m || job.part == 0 { fail lagp.BadShape { want: job.nn * job.m, got: xx.len() } }
+    let card = std.path.join(dir, "job.json")
+    if std.sys.Fs.exists(card)? { fail Taken {} }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "parts"))?
+    lagp.write_f64s(std.path.join(dir, "x.bin"), x)?
+    lagp.write_f64s(std.path.join(dir, "z.bin"), z)?
+    lagp.write_f64s(std.path.join(dir, "xx.bin"), xx)?
+    std.sys.Fs.write_atomic(card, std.bytes.of_str(std.json.encode(job)))?
+}
+
+pub fn open(dir: str) -> Job needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Job>(std.sys.Fs.read_text(std.path.join(dir, "job.json"))?)?
+}
+
+/// Works on the job in `dir` until this run has nothing left to claim.
+///
+/// Workers started together share a `run` name; a later attempt needs a new one, and does only the missing parts.
+/// Worker `seat` of `seats` starts at its own stretch of the parts, so that workers rarely reach for the same one.
+pub fn work(dir: str, run: str, seat: u64, seats: u64) -> Tally
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, lagp.BadShape, lagp.BadDesign } {
+    let job = open(dir)?
+    let z = lagp.read_f64s(std.path.join(dir, "z.bin"))?
+    if z.len() != job.n { fail lagp.BadShape { want: job.n, got: z.len() } }
+    let data = lagp.Data.from_rows(lagp.read_f64s(std.path.join(dir, "x.bin"))?, job.m, z)?
+    let claims = std.path.join(dir, "claims/$run")
+    std.sys.Fs.make_dir_all(claims)?
+
+    let tally = Tally {}
+    let parts = job.parts()
+    let first = seat * parts / std.num.max(seats, 1)
+    for round in 0..ROUNDS {
+        for i in 0..parts {
+            let k = (first + i) % parts
+            if job.has(dir, k)? || !claim(std.path.join(claims, "$k-$round"))? { continue }
+            let xx = lagp.read_f64s_at(std.path.join(dir, "xx.bin"), k * job.part * job.m, job.count(k) * job.m)?
+            try {
+                // A repeat may overwrite the first answer: both are the same, and the whole file is swapped at once.
+                lagp.write_f64s(part_path(dir, k), flatten(lagp.predict(data, xx, job.opts)?))?
+                tally.done += 1
+                if round > 0 { tally.repeats += 1 }
+            } catch {
+                lagp.linalg.NotPositiveDefinite { .. } => { tally.failed += 1 }
+                _ => ?
+            }
+        }
+    }
+    tally
+}
+
+/// Creates `path`, and answers whether this worker was the one to do so.
+fn claim(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false
+        _ => ?
+    }
+}
+
+/// The `FIELDS` numbers of each prediction, one after another.
+fn flatten(all: [lagp.Prediction]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(all.len() * FIELDS)
+    for p in all { for v in [p.mean, p.var, p.llik, p.d, p.steps.to_f64()] { out.push(v) } }
+    out
+}
+
+/// How many parts are still missing.
+pub fn missing(dir: str, job: Job) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for k in 0..job.parts() { if !job.has(dir, k)? { count += 1 } }
+    count
+}
+
+/// Joins the finished parts, in the order of the locations, into the file `to`. Holds one part in memory at a time.
+pub fn join(dir: str, to: str) -> Job
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Unfinished } {
+    let job = open(dir)?
+    let gone = missing(dir, job)?
+    if gone > 0 { fail Unfinished { missing: gone, parts: job.parts() } }
+    let out = std.sys.AtomicFile.create(to, 0o644)?
+    match try fill(out, dir, job.parts()) {
+        .Ok(_) => std.sys.AtomicFile.commit(move out)?,
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move out)
+            fail e
+        }
+    }
+    job
+}
+
+priv fn fill(out: std.sys.AtomicFile, dir: str, parts: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for k in 0..parts { out.write_all(std.sys.Fs.read(part_path(dir, k))?)? }
+}

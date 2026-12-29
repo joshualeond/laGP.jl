@@ -1,0 +1,41 @@
+namespace lagp
+
+/// The inputs disagree about how many points or dimensions there are.
+@derive(Copy, Eq, Show)
+pub struct BadShape { pub want: u64, pub got: u64 }
+
+/// `n` observations in `m` dimensions. Each dimension's coordinates sit together, so a distance to
+/// every point is `m` passes over plain runs of `f64`. There may be `room` for more than `n`.
+pub struct Data {
+    pub n: u64
+    pub m: u64
+    pub z: Vec<f64>
+    priv room: u64
+    priv x: Vec<f64>
+}
+
+/// Reads `rows` one observation after another, `m` coordinates each.
+pub fn Data.from_rows(rows: [f64], m: u64, move z: Vec<f64>) -> Data fails { BadShape } {
+    let n = z.len()
+    if rows.len() != n * m { fail BadShape { want: n * m, got: rows.len() } }
+    let x = [rows[(c % n) * m + c / n] for c in 0..n * m]
+    Data { n, m, room: n, x, z }
+}
+
+/// The coordinates of every point in dimension `k`.
+pub fn Data.column(data: Data, k: u64) -> [f64] { data.x[k * data.room..k * data.room + data.n] }
+
+/// Adds one observation. The room doubles when it runs out, so adding many costs little each.
+pub fn Data.push(mut data: Data, row: [f64], z: f64) fails { BadShape } {
+    if row.len() != data.m { fail BadShape { want: data.m, got: row.len() } }
+    if data.n == data.room {
+        let room = std.num.max(2 * data.n, 16)
+        let x = Vec.filled<f64>(room * data.m, 0.0)
+        for k in 0..data.m { std.slice.copy_from(mut x[k * room..k * room + data.n], data.column(k)) }
+        data.x = x
+        data.room = room
+    }
+    for k in 0..data.m { data.x[k * data.room + data.n] = row[k] }
+    data.z.push(z)
+    data.n += 1
+}

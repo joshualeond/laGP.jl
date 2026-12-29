@@ -1,0 +1,190 @@
+/// Does it pay to choose which simulator run to do next? Maps of the Hubble drag study start from the same few runs and
+/// grow in one of three ways: by runs in random order, by those the map is least certain about, or by those least certain
+/// among fresh candidates each round. Uncertainty is counted in percent of the drag, like the error it is meant to bring down.
+///
+///     race DIR random|map|roam|roam-absolute REPEAT     DIR holds what `tools/satdrag.R prepare` wrote; writes DIR/race-random-0.json and so on
+///
+/// Repeats 0 to 3 start from different runs.
+///
+/// There is no simulator here, so the choosers pick among the 990,000 runs that were already done.
+namespace lagp.tools.race
+
+/// Runs both maps start from, runs added at a time (as if by so many simulators at once), and where to stop.
+const START: u64 = 2000
+priv const ROUND: u64 = 100
+priv const STOP: u64 = 18_000
+/// Error is measured at these sizes.
+priv const MARKS: [u64; 6] = [2000, 4000, 6000, 9000, 13_000, 18_000]
+/// Test runs on the map, which steer the choice under `Map`. The rest only measure it.
+const STEER: u64 = 5000
+/// The chooser may take any of this many runs nearest to a location.
+const NEARBY: u64 = 64
+priv const REPEATS: u64 = 4
+/// How many runs `Roam` compares in each round.
+priv const CANDIDATES: u64 = 1000
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum Policy {
+    Random
+    /// The runs nearest to the map's least certain locations.
+    Map
+    /// The least certain of `CANDIDATES` runs not looked at before.
+    Roam
+    /// `Roam`, with uncertainty measured in drag instead of percent of the drag.
+    RoamAbsolute
+}
+
+/// Errors on the map and at the other test runs, in percent of the truth and, as `_abs`, of the mean drag, after `n` runs. `refits` counts from the start.
+@derive(std.Json)
+priv struct Mark { repeat: u64, policy: Policy, n: u64, mapped: f64, elsewhere: f64, mapped_abs: f64, elsewhere_abs: f64, refits: u64, ms: f64 }
+
+priv struct Bench { s: lagp.tools.satdrag.Study, zz: Vec<f64>, nearby: Vec<Vec<lagp.Near>>, opts: lagp.Options }
+
+priv fn is_mark(n: u64) -> bool { std.slice.any(MARKS) { at => at == n } }
+
+/// The root mean squared error, in percent of the truth, and in percent of `mean`.
+fn errors(all: [lagp.Prediction], truth: [f64], mean: f64, sd: f64) -> (f64, f64) {
+    let (relative, absolute) = (0.0f64, 0.0f64)
+    for i in 0..truth.len() {
+        let miss = mean + sd * all[i].mean - truth[i]
+        relative += (miss / truth[i]) * (miss / truth[i])
+        absolute += (miss / mean) * (miss / mean)
+    }
+    let count = truth.len().to_f64()
+    (100.0 * (relative / count).sqrt(), 100.0 * (absolute / count).sqrt())
+}
+
+/// The runs nearest to each steering location, nearest first.
+priv fn nearby(data: lagp.Data, xx: [f64]) -> Vec<Vec<lagp.Near>> needs { std.tasks.Tasks } {
+    let m = data.m
+    let out = Vec.filled<Vec<lagp.Near>>(xx.len() / m, Vec.new<lagp.Near>())
+    std.tasks.par_for_chunks_mut(mut out, 50) { c, mut some =>
+        let search = lagp.Search.new(data, 0, NEARBY)
+        for i in 0..some.len() {
+            let r = (c * 50 + i) * m
+            search.gather(data, xx[r..r + m], NEARBY)
+            some[i] = search.near.clone()
+        }
+    }
+    out
+}
+
+/// The indices of `all`, least certain first: by the standard error over the drag, squared, where `zero` is a drag of nothing
+/// in the units of the predictions, or by the standard error alone without it.
+priv fn doubtful(all: [lagp.Prediction], zero: Option<f64>) -> Vec<u64> {
+    let doubt = [match zero { .Some(at) => p.var / ((p.mean - at) * (p.mean - at)), .None => p.var } for p in all]
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b => doubt[b].cmp(doubt[a]) }
+    order
+}
+
+/// The unused runs nearest to the `ROUND` least certain locations, one each.
+priv fn choose(now: [lagp.Prediction], zero: f64, nearby: [Vec<lagp.Near>], mut used: [bool]) -> Vec<u64> {
+    let picks = Vec.with_capacity<u64>(ROUND)
+    for p in doubtful(now, .Some(zero)) {
+        if picks.len() == ROUND { break }
+        for run in nearby[p] {
+            if !used[run.id] {
+                used[run.id] = true
+                picks.push(run.id)
+                break
+            }
+        }
+    }
+    picks
+}
+
+priv fn race(b: Bench, repeat: u64, policy: Policy) -> Vec<Mark> needs { std.tasks.Tasks, std.sys.Stdio }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = lagp.tools.satdrag.M
+    let total = b.s.z.len()
+    // The runs are in random order, so each stretch of them is a random start.
+    let first = repeat * (total / REPEATS)
+    let (mean, sd) = lagp.tools.satdrag.moments(b.s.z[first..first + START])
+    let used = Vec.filled<bool>(total, false)
+    for i in first..first + START { used[i] = true }
+    let data = lagp.Data.from_rows(b.s.x[first * m..(first + START) * m], m, [(v - mean) / sd for v in b.s.z[first..first + START]])?
+    let began = std.perf.now_ns()
+    let live = lagp.Live.new(data, b.s.xx[0..STEER * m], b.opts)?
+    let marks = Vec.new<Mark>()
+    let refits: u64 = 0
+    let ns: u64 = std.perf.now_ns() - began
+    loop {
+        let n = live.data.n
+        if is_mark(n) {
+            let rest = lagp.predict(live.data, b.s.xx[STEER * m..], b.opts)?
+            let (mapped, mapped_abs) = errors(live.predictions(), b.zz[0..STEER], mean, sd)
+            let (elsewhere, elsewhere_abs) = errors(rest, b.zz[STEER..], mean, sd)
+            let mark = Mark { repeat, policy, n, mapped, elsewhere, mapped_abs, elsewhere_abs, refits, ms: ns.to_f64() / 1.0e6 }
+            std.sys.Stdio.write_out("$repeat $policy $n: $mapped% on the map, $elsewhere% elsewhere, absolute $mapped_abs% and $elsewhere_abs%, $refits refits, ${mark.ms} ms\n")?
+            marks.push(mark)
+        }
+        if n >= STOP { break }
+        let from = std.perf.now_ns()
+        let picks = match policy {
+            .Random => [first + n + i for i in 0..ROUND],
+            .Map => choose(live.predictions(), -mean / sd, b.nearby, mut used),
+            .Roam | .RoamAbsolute => {
+                let at = first + START + (n - START) / ROUND * CANDIDATES
+                let zero: Option<f64> = if policy == .Roam { .Some(-mean / sd) } else { .None }
+                let doubts = doubtful(lagp.predict(live.data, b.s.x[at * m..(at + CANDIDATES) * m], b.opts)?, zero)
+                [at + i for i in doubts[0..ROUND]]
+            }
+        }
+        let rows = Vec.with_capacity<f64>(ROUND * m)
+        for id in picks { for k in 0..m { rows.push(b.s.x[id * m + k]) } }
+        refits += live.add(rows, [(b.s.z[id] - mean) / sd for id in picks])?.refitted
+        ns += std.perf.now_ns() - from
+    }
+    marks
+}
+
+priv fn run(dir: str, policy: Policy, repeat: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { lagp.tools.satdrag.Usage, std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = lagp.tools.satdrag.M
+    let s = lagp.tools.satdrag.prepare(dir)?
+    let zz = lagp.read_f64s(std.path.join(dir, "zz.bin"))?
+    if repeat >= REPEATS || s.z.len() < REPEATS * (START + (STOP - START) / ROUND * CANDIDATES) || zz.len() <= STEER { fail lagp.tools.satdrag.Usage {} }
+    let near = nearby(lagp.Data.from_rows(s.x, m, s.z.clone())?, s.xx[0..STEER * m])
+    let opts = s.report.options("nn")
+    let name = match policy { .Random => "random", .Map => "map", .Roam => "roam", .RoamAbsolute => "roam-absolute" }
+    let b = Bench { s, zz, nearby: near, opts }
+    let marks = race(b, repeat, policy)?
+    std.sys.Fs.write_atomic(std.path.join(dir, "race-$name-$repeat.json"), std.bytes.of_str(std.json.encode(marks)))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let policy: Option<Policy> = if args.len() != 3 { .None } else {
+            match args[1] {
+                "random" => .Some(.Random),
+                "map" => .Some(.Map),
+                "roam" => .Some(.Roam),
+                "roam-absolute" => .Some(.RoamAbsolute),
+                _ => .None,
+            }
+        }
+        let .Some(policy) = policy else {
+            std.sys.Stdio.eprintln("usage: race DIR random|map|roam|roam-absolute REPEAT, with REPEAT below $REPEATS")
+            return 2
+        }
+        try {
+            run(args[0], policy, std.num.parse_u64(args[2])?)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $path")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            std.Malformed { .. } | std.Overflow { .. } | lagp.tools.satdrag.Usage {} | lagp.BadShape { .. } | lagp.BadDesign { .. } => {
+                std.sys.Stdio.eprintln("the files in DIR do not fit together or hold too few runs, or REPEAT is not one of 0 to 3")
+                1
+            }
+        }
+    }
+}

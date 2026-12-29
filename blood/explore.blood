@@ -1,0 +1,105 @@
+/// A map that decides which simulator run it needs next, while other runs are still going.
+///
+/// One task owns the [[lagp.Live]] map. Every simulator is a task of its own, and whenever one finishes, the owner takes the result in,
+/// posts the new map on the board for anyone to read, and sends the simulator to the least certain location that no other
+/// is already working on. Results may come back in any order, and nobody waits for the slowest.
+namespace lagp.explore
+
+/// One finished simulation: the inputs it ran at and what came out, in the units of the map.
+pub struct Run { pub x: Vec<f64>, pub z: f64 }
+
+/// What does the simulating. It runs at `at`, or as near to it as it can.
+pub shareable service Simulator { fn run(at: [f64]) -> Run; }
+
+/// The map after `n` observations, as readers see it.
+pub struct View { pub n: u64, pub said: Vec<lagp.Prediction> }
+
+/// A board with the map as it stands. The owner posts on it and anyone may look at any time, never seeing a map half brought up
+/// to date. Take it down with [[close]].
+pub fn board(live: lagp.Live) -> std.sync.Mutex<View> { std.sync.Mutex.new(View { n: live.data.n, said: live.predictions() }) }
+
+pub fn latest(on: std.sync.Mutex<View>) -> View { on.with { v => View { n: v.n, said: v.said.clone() } } }
+
+pub fn close(move on: std.sync.Mutex<View>) { let _ = std.sync.Mutex.into_inner(move on) }
+
+/// Where the map is asked for a run.
+priv struct Ask { place: u64, at: Vec<f64> }
+priv struct Answer { place: u64, run: Run }
+
+/// The standard error of `p` over its size, squared. `zero` is an output of nothing, in the units of the map.
+pub fn doubt(p: lagp.Prediction, zero: f64) -> f64 { p.var / ((p.mean - zero) * (p.mean - zero)) }
+
+/// The location with the most doubt among those nobody is `busy` with.
+priv fn next(said: [lagp.Prediction], busy: [bool], zero: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let top = std.f64.NEG_INFINITY
+    for i in 0..said.len() {
+        let d = doubt(said[i], zero)
+        if !busy[i] && d > top {
+            top = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Runs whatever is asked until there is nothing more to ask.
+priv fn serve(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { Simulator } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let _ = answers.send(Answer { place: ask.place, run: Simulator.run(ask.at) })
+    }
+}
+
+/// Adds `budget` runs to `live`, `seats` at a time, each where the map is least certain in proportion to its value.
+pub fn explore(mut live: lagp.Live, on: std.sync.Mutex<View>, seats: u64, budget: u64, zero: f64)
+    needs { Simulator, std.tasks.Tasks } fails { lagp.BadShape, lagp.linalg.NotPositiveDefinite } {
+    if seats == 0 || budget == 0 { return }
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    defer std.sync.Channel.release(move asks)
+    defer std.sync.Channel.release(move answers)
+    scope {
+        let crew = fork { std.tasks.for_n_bounded(seats, seats) { _ => serve(asks, answers) } }
+        // Whether it goes well or not, the simulators must hear that nothing more is coming, and be waited for.
+        defer std.tasks.Task.join_ok(move crew)
+        defer std.sync.Channel.close(asks)
+        steer(mut live, on, asks, answers, seats, budget, zero)?
+    }
+}
+
+/// The owner's side: keeps `seats` runs going until `budget` have been asked for, and takes in every answer.
+priv fn steer(mut live: lagp.Live, on: std.sync.Mutex<View>, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>,
+    seats: u64, budget: u64, zero: f64) needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.linalg.NotPositiveDefinite } {
+    let said = live.predictions()
+    let busy = Vec.filled<bool>(said.len(), false)
+    let (asked, going) = (0u64, 0u64)
+    loop {
+        while going < seats && asked < budget {
+            let .Some(place) = next(said, busy, zero) else { break }
+            busy[place] = true
+            let _ = asks.send(Ask { place, at: live.location(place).to_vec() })
+            asked += 1
+            going += 1
+        }
+        if going == 0 { return }
+        let first = try { answers.recv()? } catch { std.sync.ChannelClosed {} => return }
+        // Whatever else is ready goes in with it.
+        let ready = Vec.new<Answer>()
+        ready.push(move first)
+        let _ = answers.drain(mut ready)
+        let (rows, z) = (Vec.new<f64>(), Vec.new<f64>())
+        for a in ready {
+            if a.run.x.len() != live.data.m { fail lagp.BadShape { want: live.data.m, got: a.run.x.len() } }
+            busy[a.place] = false
+            for v in a.run.x { rows.push(v) }
+            z.push(a.run.z)
+        }
+        going -= ready.len()
+        live.add(rows, z)?
+        said = live.predictions()
+        // The copy is made first, so that readers wait only for the swap.
+        let view = View { n: live.data.n, said: said.clone() }
+        on.with { mut old => old = view }
+    }
+}

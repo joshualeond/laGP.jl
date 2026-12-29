@@ -1,0 +1,77 @@
+namespace lagp.explore
+
+/// A smooth surface, simulated exactly where asked. Some places take longer than others.
+priv layer Simulator.Smooth: Simulator needs { std.tasks.Tasks } {
+    fn run(at: [f64]) -> Run {
+        let ns = ((at[0] * 97.0).to_u64() % 4) * 200_000
+        let _ = try { std.tasks.sleep(std.time.nanos(ns))? }
+        Run { x: at.to_vec(), z: surface(at) }
+    }
+}
+
+/// A simulator that answers with too few inputs.
+priv layer Simulator.Broken: Simulator {
+    fn run(at: [f64]) -> Run { Run { x: at[1..].to_vec(), z: 0.0 } }
+}
+
+priv const OPTS: lagp.Options = lagp.Options { method: .Nearest, end: 20, close: 40, lengthscale: .Fixed(0.3) }
+
+priv fn surface(at: [f64]) -> f64 { 5.0 + std.f64.sin(6.0 * at[0]) + at[1] * at[1] }
+
+priv fn spread(i: u64, by: f64) -> f64 {
+    let v = i.to_f64() * by
+    v - v.floor()
+}
+
+priv fn points(n: u64, skip: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(2 * n)
+    for i in skip..skip + n { out.push(spread(i, 0.618_033_988_7)); out.push(spread(i, 0.754_877_666_2)) }
+    out
+}
+
+priv fn map() -> lagp.Live needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let x = points(60, 0)
+    lagp.Live.new(lagp.Data.from_rows(x, 2, [surface(x[2 * i..2 * i + 2]) for i in 0..60])?, points(50, 1000), OPTS)?
+}
+
+priv fn worst_doubt(said: [lagp.Prediction]) -> f64 {
+    let worst = 0.0
+    for p in said { worst = std.f64.max(worst, doubt(p, 0.0)) }
+    worst
+}
+
+/// Explores with a board of its own, and answers what was last on it.
+priv fn explored(mut live: lagp.Live, seats: u64, budget: u64) -> View
+    needs { Simulator, std.tasks.Tasks } fails { lagp.BadShape, lagp.linalg.NotPositiveDefinite } {
+    let on = board(live)
+    defer close(move on)
+    explore(mut live, on, seats, budget, 0.0)?
+    latest(on)
+}
+
+test "simulators finishing out of order leave the map a fresh run would give, with less doubt" {
+    provide { std.tasks.PoolTasks, Simulator.Smooth } {
+        let live = map()?
+        let before = worst_doubt(live.predictions())
+        let View { n, said } = explored(mut live, 6, 40)?
+        assert n == 100
+        let want = lagp.predict(live.data, points(50, 1000), OPTS)?
+        for i in 0..want.len() { assert said[i].mean == want[i].mean && said[i].var == want[i].var }
+        assert worst_doubt(said) < before / 2.0
+    }
+}
+
+test "a simulator that answers nonsense stops the search instead of hanging it" {
+    provide { std.tasks.PoolTasks, Simulator.Broken } {
+        let live = map()?
+        let refused = try { explored(mut live, 4, 40)?; false } catch { lagp.BadShape { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "more seats than locations still spends the budget once" {
+    provide { std.tasks.PoolTasks, Simulator.Smooth } {
+        let live = map()?
+        assert explored(mut live, 80, 70)?.n == 130
+    }
+}

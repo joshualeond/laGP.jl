@@ -1,0 +1,89 @@
+/// Keeps 10,000 predictions of the Hubble drag study current while its last simulator runs arrive, and holds the
+/// result against starting over.
+///
+///     live DIR        DIR holds what `tools/satdrag.R prepare` wrote
+namespace lagp.tools.live
+
+/// Runs that arrive one at a time, and then the size of one batch.
+priv const SINGLES: u64 = 1000
+priv const BATCH: u64 = 10_000
+
+priv fn differ(a: [lagp.Prediction], b: [lagp.Prediction]) -> u64 {
+    let count: u64 = 0
+    for i in 0..a.len() {
+        if a[i].mean != b[i].mean || a[i].var != b[i].var || a[i].llik != b[i].llik || a[i].d != b[i].d { count += 1 }
+    }
+    count
+}
+
+priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { lagp.tools.satdrag.Usage, std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = lagp.tools.satdrag.M
+    let s = lagp.tools.satdrag.prepare(dir)?
+    let n = s.z.len()
+    if n < 2 * (SINGLES + BATCH) { fail lagp.tools.satdrag.Usage {} }
+    let (mean, sd) = lagp.tools.satdrag.moments(s.z)
+    let z = [(v - mean) / sd for v in s.z]
+    let first = n - SINGLES - BATCH
+
+    for name in ["nn", "alc-near", "alc"] {
+        let opts = s.report.options(name)
+        let began = std.perf.now_ns()
+        let live = lagp.Live.new(lagp.Data.from_rows(s.x[0..first * m], m, z.slice(0, first))?, s.xx, opts)?
+        std.sys.Stdio.write_out("$name: built on $first runs in ${lagp.tools.satdrag.ms_since(began)} ms\n")?
+
+        // The first arrival also makes room for the rest.
+        let from = std.perf.now_ns()
+        let _ = live.add(s.x[first * m..(first + 1) * m], z[first..first + 1])?
+        std.sys.Stdio.write_out("  first arrival, which moves the data to a larger place: ${lagp.tools.satdrag.ms_since(from)} ms\n")?
+        let times = Vec.with_capacity<f64>(SINGLES)
+        let refitted: u64 = 0
+        let total = 0.0
+        for r in first + 1..first + SINGLES {
+            let from = std.perf.now_ns()
+            refitted += live.add(s.x[r * m..(r + 1) * m], z[r..r + 1])?.refitted
+            let ms = lagp.tools.satdrag.ms_since(from)
+            times.push(ms)
+            total += ms
+        }
+        let count = times.len()
+        std.slice.sort_f64(mut times)
+        std.sys.Stdio.write_out("  one at a time: mean ${total / count.to_f64()} ms, median ${times[count / 2]} ms, 99% ${times[count * 99 / 100]} ms, worst ${times[count - 1]} ms, ${refitted.to_f64() / count.to_f64()} refits each\n")?
+
+        let from = std.perf.now_ns()
+        let batch = live.add(s.x[(n - BATCH) * m..], z[n - BATCH..])?
+        std.sys.Stdio.write_out("  $BATCH at once: ${lagp.tools.satdrag.ms_since(from)} ms, ${batch.refitted} refits\n")?
+
+        let data = lagp.Data.from_rows(s.x, m, z.clone())?
+        let from = std.perf.now_ns()
+        let fresh = lagp.predict(data, s.xx, opts)?
+        std.sys.Stdio.write_out("  starting over: ${lagp.tools.satdrag.ms_since(from)} ms, ${differ(live.predictions(), fresh)} of ${fresh.len()} predictions differ\n")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: live DIR")
+            return 2
+        }
+        try {
+            run(args[0])?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $path")
+                1
+            }
+            lagp.linalg.NotPositiveDefinite { pivot } => {
+                std.sys.Stdio.eprintln("covariance is not positive definite at pivot $pivot")
+                1
+            }
+            lagp.tools.satdrag.Usage {} | lagp.BadShape { .. } | lagp.BadDesign { .. } => {
+                std.sys.Stdio.eprintln("the files in DIR do not fit together, or hold too few runs")
+                1
+            }
+        }
+    }
+}

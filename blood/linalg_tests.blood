@@ -1,0 +1,58 @@
+namespace lagp.linalg
+
+/// The correlations of `n` points on a line, with a nugget: well conditioned and positive definite.
+priv fn sample(n: u64) -> Vec<f64> {
+    let a = Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let t = i.to_f64() - j.to_f64()
+            a[i * n + j] = std.f64.exp(-t * t / 5.0) + (if i == j { 0.01 } else { 0.0 })
+        }
+    }
+    a
+}
+
+test "invert undoes the matrix it was factored from" {
+    for n in 1..26 {
+        let a = sample(n)
+        let l = a.clone()
+        let coef = Vec.filled<f64>(n, 0.0)
+        let row = Vec.filled<f64>(n, 0.0)
+        cholesky(mut l, n, mut coef, mut row)?
+        let w = Vec.filled<f64>(n * n, 0.0)
+        let inv = Vec.filled<f64>(n * n, 0.0)
+        invert(l, n, mut w, mut coef, mut row, mut inv)
+        let id = Vec.filled<f64>(n * n, 0.0)
+        lagp.simd.mul_symmetric(a, inv, n, mut id)
+        let worst = 0.0
+        for i in 0..n {
+            for j in 0..n {
+                let want = if i == j { 1.0 } else { 0.0 }
+                worst = std.f64.max(worst, (id[i * n + j] - want).abs())
+            }
+        }
+        assert worst < 1.0e-10
+    }
+}
+
+test "log_det and trace_of_square agree with 2 x 2 arithmetic" {
+    let coef: Vec<f64> = [0.0, 0.0]
+    let row: Vec<f64> = [0.0, 0.0]
+    let a: Vec<f64> = [4.0, 1.0, 1.0, 3.0]
+    assert trace_of_square(a, 2) == 16.0 + 9.0 + 2.0
+    cholesky(mut a, 2, mut coef, mut row)?
+    assert (log_det(a, 2) - std.f64.ln(11.0)).abs() < 1.0e-14
+}
+
+test "cholesky names the pivot that failed" {
+    let coef: Vec<f64> = [0.0, 0.0]
+    let row: Vec<f64> = [0.0, 0.0]
+    let a: Vec<f64> = [1.0, 2.0, 2.0, 1.0]
+    let pivot = try {
+        cholesky(mut a, 2, mut coef, mut row)?
+        9
+    } catch {
+        NotPositiveDefinite { pivot } => pivot
+    }
+    assert pivot == 1
+}

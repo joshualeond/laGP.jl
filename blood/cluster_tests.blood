@@ -1,0 +1,86 @@
+namespace lagp.cluster
+
+priv const N: u64 = 400
+priv const NN: u64 = 53
+
+priv struct Problem { job: Job, x: Vec<f64>, z: Vec<f64>, xx: Vec<f64> }
+
+/// The fractional part of `i * by`: points that never fall into step.
+priv fn spread(i: u64, by: f64) -> f64 {
+    let v = i.to_f64() * by
+    v - v.floor()
+}
+
+/// A wavy surface on a scattered design, and a job whose last part is short.
+priv fn problem() -> Problem {
+    let x = Vec.new<f64>()
+    for i in 0..N { x.push(spread(i, 0.618_033_988_7)); x.push(spread(i, 0.754_877_666_2)) }
+    let xx = Vec.new<f64>()
+    for i in 0..NN { xx.push(spread(i + 7, 0.324_717_957_2)); xx.push(spread(i + 7, 0.569_840_290_9)) }
+    let z = [std.f64.sin(6.0 * x[2 * i]) + x[2 * i + 1] * x[2 * i + 1] for i in 0..N]
+    let prior = lagp.Gamma { shape: 1.5, rate: 3.0 }
+    let opts = lagp.Options { end: 20, close: 60, lengthscale: .Estimate { start: 0.1, min: 1.0e-4, max: 5.0, prior } }
+    Problem { job: Job { m: 2, n: N, nn: NN, part: 8, opts }, x, z, xx }
+}
+
+/// Whether the joined file holds exactly what one call to `lagp.predict` answers.
+priv fn matches(p: Problem, path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let want = lagp.predict(lagp.Data.from_rows(p.x, p.job.m, p.z.clone())?, p.xx, p.job.opts)?
+    lagp.read_f64s(path)? == flatten(want)
+}
+
+test "workers side by side give the answers of one call, bit for bit" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = problem()
+        create("job", p.job, p.x, p.z, p.xx)?
+        let tallies = std.tasks.par_map([0u64, 1, 2]) { seat =>
+            let t: Option<Tally> = try { work("job", "a", seat, 3)? }
+            t
+        }
+        let done: u64 = 0
+        let repeats: u64 = 0
+        for t in tallies {
+            let .Some(one) = t else { std.test.fail_msg("a worker failed"); return }
+            done += one.done
+            repeats += one.repeats
+        }
+        assert done - repeats == 7
+        let out = "out.bin"
+        let _ = join("job", out)?
+        assert matches(p, out)?
+    }
+}
+
+test "a dead worker's part is redone, and a new run does only what is missing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = problem()
+        create("job", p.job, p.x, p.z, p.xx)?
+        std.sys.Fs.make_dir_all(std.path.join("job", "claims/a"))?
+        assert claim(std.path.join("job", "claims/a/3-0"))?
+        assert !claim(std.path.join("job", "claims/a/3-0"))?
+        assert work("job", "a", 0, 1)? == Tally { done: 7, repeats: 1, failed: 0 }
+
+        std.sys.Fs.remove(part_path("job", 5))?
+        let early = try {
+            let _ = join("job", "out.bin")?
+            Unfinished { missing: 0, parts: 0 }
+        } catch {
+            Unfinished { missing, parts } => Unfinished { missing, parts }
+            _ => ?
+        }
+        assert early == Unfinished { missing: 1, parts: 7 }
+        assert work("job", "b", 0, 1)? == Tally { done: 1, repeats: 0, failed: 0 }
+        let _ = join("job", "out.bin")?
+        assert matches(p, "out.bin")?
+    }
+}
+
+test "a second job cannot land on the parts of the first" {
+    provide { std.sys.MemFs } {
+        let p = problem()
+        create("job", p.job, p.x, p.z, p.xx)?
+        let again = try { create("job", p.job, p.x, p.z, p.xx)?; false } catch { Taken {} => true, _ => ? }
+        assert again
+    }
+}

@@ -1,0 +1,382 @@
+/// A [[lagp.Live]] map that learns its own settings and checks itself.
+///
+/// Everything that is global about the map is a [[Tuning]]: how much each input matters, everywhere or in each part of its range, the
+/// bounds of the lengthscale, and whether a global trend comes first and the local GPs only fit what it leaves over. While a tuning stands, arrivals cost what they cost
+/// `Live`, and the answers are those of a fresh map to the last bit. As the data grow a better tuning can be learned from a copy of
+/// them, by a task in the background, and swapped in with a map already built for it: see [[follow]].
+///
+/// The map also predicts some arrivals before it takes them in. How far off it was, in standard errors, sets the width of its 95%
+/// intervals. That is honest where arrivals are spread like the locations, and not where they are chosen for being uncertain.
+namespace lagp.tuned
+
+/// What stays the same from one tuning to the next.
+pub struct Plan {
+    /// The local fits. Their lengthscale only counts until it is learned. On the drag study 100 neighbours did clearly better than
+    /// laGP's 50, for about twice the time.
+    pub opts: lagp.Options = lagp.Options { method: .Nearest, end: 100, close: 200, lengthscale: .Fixed(1.0) }
+    /// The most observations the global fit sees. Its cost grows as the cube.
+    pub sample: u64 = 1000
+    /// How many observations are predicted without themselves to compare tunings, and how many tests the intervals rest on.
+    pub tests: u64 = 500
+    /// One arrival in so many is predicted before it is taken in. Each costs a search through all the data.
+    pub every: u64 = 10
+    /// Whether to try a global trend.
+    pub trend: bool = true
+    /// Whether to try stretching each input more in some parts of its range than in others.
+    pub warp: bool = true
+    /// The most observations a warp is learned from. It has more to learn than the scales do.
+    pub warp_sample: u64 = 2000
+}
+
+/// Everything about a map that all of its locations share.
+pub struct Tuning {
+    /// How many observations there were when it was learned.
+    pub learned_at: u64
+    /// What each input is divided by where there is no warp: the larger, the less it matters.
+    pub roots: Vec<f64>
+    /// What takes the place of dividing by the roots, if it was found to help.
+    pub warp: Option<lagp.Warp>
+    pub mean: f64
+    pub sd: f64
+    pub opts: lagp.Options
+    /// A trend in the scaled inputs, if it was found to help.
+    pub trend: Option<lagp.Trend>
+}
+
+/// A prediction in the units of the data, with a 95% interval as wide as the tests say it must be.
+@derive(Copy)
+pub struct Forecast { pub mean: f64, pub low: f64, pub high: f64 }
+
+/// The latest tests: how many standard errors each prediction was off.
+priv struct Tests { off: Vec<f64>, next: u64, room: u64 }
+
+pub struct Tuned {
+    pub tuning: Tuning
+    pub live: lagp.Live
+    plan: Plan
+    /// The data and the locations as they came, for the next tuning.
+    x: Vec<f64>
+    z: Vec<f64>
+    xx: Vec<f64>
+    /// The trend at the locations.
+    priv base: Vec<f64>
+    priv tests: Tests
+}
+
+priv fn Tests.push(mut t: Tests, off: f64) {
+    if t.off.len() < t.room { t.off.push(off) } else { t.off[t.next] = off }
+    t.next = (t.next + 1) % t.room
+}
+
+/// How many standard errors to either side hold 95% of new observations: the rank that conformal prediction takes.
+/// With fewer than 19 tests that is unknown, and it answers 1.96.
+priv fn Tests.margin(t: Tests) -> f64 {
+    let sorted = t.off.clone()
+    std.slice.sort_f64(mut sorted)
+    let rank = ((sorted.len() + 1).to_f64() * 0.95).ceil().to_u64()
+    if rank > sorted.len() { 1.96 } else { sorted[rank - 1] }
+}
+
+priv fn moments(z: [f64]) -> (f64, f64) {
+    let sum = 0.0
+    for v in z { sum += v }
+    let mean = sum / z.len().to_f64()
+    let squares = 0.0
+    for v in z { squares += (v - mean) * (v - mean) }
+    // A flat surface has no spread to divide by.
+    let sd = (squares / z.len().to_f64()).sqrt()
+    (mean, if sd > 0.0 { sd } else { 1.0 })
+}
+
+/// The rows as the local GPs see them: warped, or else divided by the roots.
+fn Tuning.scaled(t: Tuning, rows: [f64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let m = t.roots.len()
+    match t.warp {
+        .Some(warp) => warp.at(rows),
+        .None => [rows[i] / t.roots[i % m] for i in 0..rows.len()],
+    }
+}
+
+/// The trend at rows already scaled, or nothing.
+fn Tuning.base(t: Tuning, scaled: [f64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    match t.trend {
+        .Some(trend) => trend.at(scaled),
+        .None => Vec.filled<f64>(scaled.len() / t.roots.len(), 0.0),
+    }
+}
+
+/// The observations as the local GPs see them.
+fn Tuning.data(t: Tuning, x: [f64], z: [f64]) -> lagp.Data needs { std.tasks.Tasks } fails { lagp.BadShape } {
+    let scaled = t.scaled(x)
+    let base = t.base(scaled)
+    lagp.Data.from_rows(scaled, t.roots.len(), [(z[i] - t.mean) / t.sd - base[i] for i in 0..z.len()])?
+}
+
+/// Predicts each of `ids` from all the other observations, and answers the root mean squared error and how many standard
+/// errors each was off.
+priv fn recheck(data: lagp.Data, opts: lagp.Options, ids: [u64]) -> (f64, Vec<f64>)
+    needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let out = Vec.filled<Result<lagp.Prediction, lagp.linalg.NotPositiveDefinite>>(ids.len(), .Err(lagp.linalg.NotPositiveDefinite { pivot: 0 }))
+    let chunk = lagp.share(ids.len())
+    std.tasks.par_for_chunks_mut(mut out, chunk) { c, mut some =>
+        let local = lagp.Local.new(data, opts)
+        for i in 0..some.len() { some[i] = try local.predict_unseen(data, ids[c * chunk + i]) }
+    }
+    let squares = 0.0
+    let off = Vec.with_capacity<f64>(ids.len())
+    for i in 0..ids.len() {
+        let p = out[i]?
+        let miss = (p.mean - data.z[ids[i]]).abs()
+        squares += miss * miss
+        off.push(miss / p.var.sqrt())
+    }
+    ((squares / std.num.max(ids.len(), 1).to_f64()).sqrt(), off)
+}
+
+/// `count` of `0..n`, evenly spread, starting `shift` in.
+priv fn spread(n: u64, count: u64, shift: u64) -> Vec<u64> { [(i * n / count + shift) % n for i in 0..count] }
+
+/// The rows and outputs of `ids`, the outputs standardized.
+priv fn pick(x: [f64], z: [f64], m: u64, ids: [u64], mean: f64, sd: f64) -> (Vec<f64>, Vec<f64>) {
+    let rows = Vec.with_capacity<f64>(ids.len() * m)
+    for i in ids { for v in x[i * m..(i + 1) * m] { rows.push(v) } }
+    (rows, [(z[i] - mean) / sd for i in ids])
+}
+
+/// A separable GP at its posterior mode.
+priv fn separable(x: [f64], y: [f64], m: u64) -> lagp.GpSep needs { std.tasks.Tasks } fails { lagp.linalg.NotPositiveDefinite } {
+    let d = lagp.Range.of_lengthscale(x, m)
+    let gp = lagp.GpSep.new(x, y, Vec.filled<f64>(m, d.start), 1.0e-4)?
+    // A column that hardly matters needs more room than the largest distance.
+    let _ = gp.maximize(lagp.Range { start: d.start, min: d.min, max: 100.0 * d.max }, lagp.Range { start: 1.0e-4, min: lagp.TOL, max: 1.0 })?
+    gp
+}
+
+/// Learns a tuning from rows `x` and outputs `z`: a separable GP on a sample finds the scales, and another starts from it to find a warp.
+/// What neither saw then decides between the two, each with the mean of its GP as a trend and without.
+priv fn learn(x: [f64], z: [f64], m: u64, plan: Plan) -> (Tuning, Vec<f64>, lagp.Data)
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let n = z.len()
+    // Something must be left to test on.
+    let size = std.num.min(plan.sample, n * 4 / 5)
+    let sample = spread(n, size, 0)
+    let warp_sample = spread(n, std.num.min(plan.warp_sample, n * 4 / 5), 0)
+    let seen = Vec.filled<bool>(n, false)
+    for i in sample { seen[i] = true }
+    if plan.warp { for i in warp_sample { seen[i] = true } }
+    let rest = [i for i in 0..n if !seen[i]]
+    let ids = [rest[i] for i in spread(rest.len(), std.num.min(plan.tests, rest.len()), 0)]
+
+    let (mean, sd) = moments(z)
+    let (some, y) = pick(x, z, m, sample, mean, sd)
+    let gp = separable(some, y, m)?
+    let roots = [gp.lengthscale(k).sqrt() for k in 0..m]
+    let base = Tuning { learned_at: n, roots, warp: .None, mean, sd, opts: plan.opts.clone(), trend: .None }
+    let choices: Vec<Tuning> = [base.clone()]
+    if plan.trend {
+        let sloped = base.clone()
+        sloped.trend = .Some(gp.trend().rescaled())
+        choices.push(sloped)
+    }
+    if plan.warp {
+        let (more, y) = pick(x, z, m, warp_sample, mean, sd)
+        let (warp, inner) = lagp.Warp.learn(more, y, gp)?
+        let bent = base.clone()
+        bent.warp = .Some(warp)
+        choices.push(bent.clone())
+        if plan.trend {
+            bent.trend = .Some(inner.trend())
+            choices.push(bent)
+        }
+    }
+
+    let best = tried(choices[0], x, z, some, ids)?
+    for t in choices[1..] {
+        let other = tried(t, x, z, some, ids)?
+        if other.error < best.error { best = other }
+    }
+    (best.tuning, best.off, best.data)
+}
+
+/// A tuning with its lengthscale bounds set, the data under it, and how it did on observations predicted from all the others.
+priv struct Tried { tuning: Tuning, data: lagp.Data, error: f64, off: Vec<f64> }
+
+/// Tries `t` on `ids`, with bounds from the rows of `some`.
+priv fn tried(t: Tuning, x: [f64], z: [f64], some: [f64], ids: [u64]) -> Tried
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let tuning = t.clone()
+    let r = lagp.Range.of_lengthscale(tuning.scaled(some), t.roots.len())
+    let prior = lagp.Gamma { shape: 1.5, rate: Q95 / r.max }
+    tuning.opts.lengthscale = .Estimate { start: r.start, min: r.min, max: r.max, prior }
+    tuning.opts.check(z.len() - 1)?
+    let data = tuning.data(x, z)?
+    let (error, off) = recheck(data, tuning.opts, ids)?
+    Tried { tuning, data, error, off }
+}
+
+/// The 95% quantile of a Gamma(3/2, 1): `darg` in R sets its prior so that the largest lengthscale sits there.
+priv const Q95: f64 = 3.907_363_951_698_592
+
+/// Learns a tuning from rows `x` and outputs `z`, and predicts at every location of `xx` under it.
+pub fn Tuned.new(x: [f64], z: [f64], xx: [f64], m: u64, plan: Plan) -> Tuned
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    if m == 0 || x.len() != z.len() * m { fail lagp.BadShape { want: z.len() * m, got: x.len() } }
+    plan.opts.check(z.len())?
+    let (tuning, off, data) = learn(x, z, m, plan)?
+    let scaled = tuning.scaled(xx)
+    let base = tuning.base(scaled)
+    let live = lagp.Live.new(move data, scaled, tuning.opts)?
+    let tests = Tests { off, next: 0, room: plan.tests }
+    Tuned { tuning, live, plan: plan.clone(), x: x.to_vec(), z: z.to_vec(), xx: xx.to_vec(), base, tests }
+}
+
+/// Adds observations, after testing the map on some of them.
+pub fn Tuned.add(mut t: Tuned, rows: [f64], z: [f64]) -> lagp.Change
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let m = t.tuning.roots.len()
+    if rows.len() != z.len() * m { fail lagp.BadShape { want: z.len() * m, got: rows.len() } }
+    let scaled = t.tuning.scaled(rows)
+    let base = t.tuning.base(scaled)
+    let y = [(z[i] - t.tuning.mean) / t.tuning.sd - base[i] for i in 0..z.len()]
+    let tested = [i for i in 0..z.len() if (t.z.len() + i) % t.plan.every == 0]
+    // The older of more tests than there is room for would be forgotten again at once.
+    if tested.len() > t.plan.tests { tested = tested.slice(tested.len() - t.plan.tests, tested.len()) }
+    if tested.len() > 0 {
+        let at = Vec.with_capacity<f64>(tested.len() * m)
+        for i in tested { for v in scaled[i * m..(i + 1) * m] { at.push(v) } }
+        let said = lagp.predict(t.live.data, at, t.tuning.opts)?
+        for j in 0..tested.len() { t.tests.push((said[j].mean - y[tested[j]]).abs() / said[j].var.sqrt()) }
+    }
+    for v in rows { t.x.push(v) }
+    for v in z { t.z.push(v) }
+    t.live.add(scaled, y)?
+}
+
+/// How many observations are in.
+pub fn Tuned.len(t: Tuned) -> u64 { t.z.len() }
+
+/// How many standard errors the 95% intervals now reach to either side.
+pub fn Tuned.margin(t: Tuned) -> f64 { t.tests.margin() }
+
+/// The current predictions, in the order of the locations.
+pub fn Tuned.forecasts(t: Tuned) -> Vec<Forecast> {
+    let margin = t.margin()
+    let (mean, sd) = (t.tuning.mean, t.tuning.sd)
+    let said = t.live.predictions()
+    let out = Vec.with_capacity<Forecast>(said.len())
+    for i in 0..said.len() {
+        let at = mean + sd * (t.base[i] + said[i].mean)
+        let reach = sd * margin * said[i].var.sqrt()
+        out.push(Forecast { mean: at, low: at - reach, high: at + reach })
+    }
+    out
+}
+
+/// Whether the data have doubled since the tuning was learned.
+pub fn Tuned.due(t: Tuned) -> bool { t.len() >= 2 * t.tuning.learned_at }
+
+/// A new map from the same data under a tuning learned from all of them. `t` stays as it is.
+pub fn Tuned.relearned(t: Tuned) -> Tuned needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    Tuned.new(t.x, t.z, t.xx, t.tuning.roots.len(), t.plan)?
+}
+
+/// Observations that arrived together, one row after another.
+pub struct Batch { pub rows: Vec<f64>, pub z: Vec<f64> }
+
+/// The map after `n` observations, under a tuning learned from `learned_at` of them, as readers see it.
+pub struct View { pub n: u64, pub learned_at: u64, pub said: Vec<Forecast> }
+
+/// What a lesson came to. A tuning that cannot be fitted is no reason to stop: the old one still stands.
+priv enum Lesson { Learned(Tuned), Failed }
+
+pub fn Tuned.view(t: Tuned) -> View { View { n: t.len(), learned_at: t.tuning.learned_at, said: t.forecasts() } }
+
+/// Learns from every copy of the map it is sent, until there are no more.
+priv fn teach(copies: std.sync.Channel<Tuned>, lessons: std.sync.Channel<Lesson>) needs { std.tasks.Tasks } {
+    loop {
+        let old = try { copies.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let lesson: Lesson = try { .Learned(old.relearned()?) } catch {
+            lagp.BadShape { .. } | lagp.BadDesign { .. } | lagp.linalg.NotPositiveDefinite { .. } => .Failed
+        }
+        let _ = lessons.send(lesson)
+    }
+}
+
+/// Takes in batches from `feed` until it is closed, and posts the map on the board `on` after each step.
+///
+/// Whenever the data have doubled, a task in the background learns a new tuning and builds the map for it, while this one goes on. The
+/// new map then catches up on what it missed and takes over. A lesson still going when `feed` closes is waited for.
+pub fn follow(mut t: Tuned, feed: std.sync.Channel<Batch>, on: std.sync.Mutex<View>)
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let copies = std.sync.Channel.unbounded<Tuned>()
+    let lessons = std.sync.Channel.unbounded<Lesson>()
+    defer std.sync.Channel.release(move copies)
+    defer std.sync.Channel.release(move lessons)
+    scope {
+        let teacher = fork { teach(copies, lessons) }
+        defer std.tasks.Task.join_ok(move teacher)
+        defer std.sync.Channel.close(copies)
+        attend(mut t, feed, on, copies, lessons)?
+    }
+}
+
+/// How often a quiet feed is left to see whether a lesson is over.
+priv const GLANCE_NS: u64 = 20_000_000
+
+priv fn attend(mut t: Tuned, feed: std.sync.Channel<Batch>, on: std.sync.Mutex<View>, copies: std.sync.Channel<Tuned>, lessons: std.sync.Channel<Lesson>)
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    // After a failed lesson the next waits until there is twice as much to learn from.
+    let next = 2 * t.tuning.learned_at
+    let learning = false
+    let open = true
+    while open || learning {
+        let news = false
+        if open {
+            match feed.recv_timeout(GLANCE_NS) {
+                .Ok(batch) => {
+                    // Whatever has piled up goes in with it, so that a fast feed makes for larger steps, not a growing queue.
+                    let (rows, z) = (batch.rows.clone(), batch.z.clone())
+                    while feed.try_recv().ok() is .Some(more) {
+                        for v in more.rows { rows.push(v) }
+                        for v in more.z { z.push(v) }
+                    }
+                    t.add(rows, z)?
+                    news = true
+                }
+                .Err(.Timeout) => {}
+                .Err(.Closed) => { open = false }
+            }
+        }
+        if learning {
+            let over: Option<Lesson> = if open { lessons.try_recv().ok() } else { try { lessons.recv()? } }
+            if over is .Some(lesson) {
+                learning = false
+                if lesson is .Learned(fresh) {
+                    t.hand_over(mut fresh)?
+                    t = fresh
+                    news = true
+                }
+            }
+        }
+        if !learning && open && t.len() >= next {
+            next = 2 * t.len()
+            learning = true
+            let _ = copies.send(t.clone())
+        }
+        if news {
+            let view = t.view()
+            on.with { mut old => old = view }
+        }
+    }
+}
+
+/// Brings `fresh`, learned from an earlier copy of this map, up to date.
+priv fn Tuned.hand_over(t: Tuned, mut fresh: Tuned)
+    needs { std.tasks.Tasks } fails { lagp.BadShape, lagp.BadDesign, lagp.linalg.NotPositiveDefinite } {
+    let n = fresh.len()
+    let m = t.tuning.roots.len()
+    if n < t.len() { let _ = fresh.add(t.x[n * m..], t.z[n..])? }
+}
+
+/// Takes a board down.
+pub fn close(move on: std.sync.Mutex<View>) { let _ = std.sync.Mutex.into_inner(move on) }

@@ -1,0 +1,37 @@
+namespace lagp
+
+priv const X: [f64; 16] = [0.0, 4.0, 4.0, 0.0, 1.0, 1.0, 5.0, 7.0, 7.0, 5.0, 3.0, 3.0, 6.0, 2.0, 2.0, 6.0]
+priv const Z: [f64; 8] = [49.915_977_713_976_69, 50.731_604_852_792_41, 72.643_742_125_206_37, 66.112_647_152_685_82, 59.422_123_066_278_075, 77.438_240_137_818_24, 49.995_761_854_430_97, 54.138_431_249_126_17]
+
+test "a separable fit reaches the mode laGP.jl finds" {
+    provide { std.tasks.PoolTasks } {
+        let x = [v / 7.0 for v in X]
+        let d = Range.of_lengthscale(x, 2)
+        let g = Range.of_nugget(Z)
+        let gp = GpSep.new(x, Z, [d.start, d.start], g.start)?
+        gp.maximize(d, g)?
+        assert (gp.lengthscale(0) - 0.613_216_456_84).abs() < 1.0e-4
+        assert (gp.lengthscale(1) - 0.709_108_943_11).abs() < 1.0e-4
+        assert (gp.nugget() - 0.001_526_508_44).abs() < 1.0e-6
+    }
+}
+
+test "the separable likelihood matches laGP.jl, and its gradient matches differences" {
+    provide { std.tasks.PoolTasks } {
+        let x = [v / 7.0 for v in X]
+        let d: Vec<f64> = [0.613_216_456_839_949_4, 0.709_108_943_114_343_5]
+        let g = 0.001_526_508_436_867_365_8
+        let gp = GpSep.new(x, Z, d, g)?
+        assert (gp.llik() + 28.808_998_535_335_54).abs() < 1.0e-9
+        let slope: Vec<f64> = [0.0, 0.0, 0.0]
+        gp.gradient(mut slope)
+        let h: f64 = 1.0e-6
+        for k in 0..3 {
+            let step = if k == 2 { h * g } else { h }
+            let up = if k == 2 { GpSep.new(x, Z, d, g + step)? } else { GpSep.new(x, Z, [d[i] + if i == k { step } else { 0.0 } for i in 0..2], g)? }
+            let down = if k == 2 { GpSep.new(x, Z, d, g - step)? } else { GpSep.new(x, Z, [d[i] - if i == k { step } else { 0.0 } for i in 0..2], g)? }
+            let want = (up.llik() - down.llik()) / (2.0 * step)
+            assert (slope[k] - want).abs() < 1.0e-3 * std.f64.max(1.0, want.abs())
+        }
+    }
+}

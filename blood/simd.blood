@@ -1,0 +1,239 @@
+// Kernel: f64x4 loops for the sums, distances and exponentials under every GP routine.
+// Reference: simd_tests.blood#ref_exp_neg
+// Test: simd_tests.blood#simd kernels match their scalar references at every tail length
+namespace lagp.simd
+
+/// Adding this rounds a small `f64` to an integer held in its low mantissa bits.
+priv const ROUND: f64 = 6_755_399_441_055_744.0
+priv const INV_LN2: f64 = 1.442_695_040_888_963_4
+priv const LN2_HI: f64 = 0.693_147_180_369_123_8
+priv const LN2_LO: f64 = 1.908_214_929_270_587_7e-10
+
+/// `sum(a[i] * b[i])`.
+pub fn dot(a: [f64], b: [f64]) -> f64 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = std.simd.f64x4.splat(0.0)
+    let s2 = std.simd.f64x4.splat(0.0)
+    let s3 = std.simd.f64x4.splat(0.0)
+    while i + 16 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), s1)
+        s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 8), std.simd.f64x4.load_slice(b, i + 8), s2)
+        s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 12), std.simd.f64x4.load_slice(b, i + 12), s3)
+        i += 16
+    }
+    s0 = s0 + s2
+    s1 = s1 + s3
+    while i + 8 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), s1)
+        i += 8
+    }
+    let sum = (s0 + s1).reduce_add()
+    while i < n {
+        sum = std.f64.fma(a[i], b[i], sum)
+        i += 1
+    }
+    sum
+}
+
+/// `y += c0 * x[0..n] + c1 * x[ld..] + c2 * x[2 * ld..] + c3 * x[3 * ld..]`: four rows of `x` in one pass over `y`.
+pub fn axpy4(c: [f64; 4], x: [f64], ld: u64, mut y: [f64]) requires x.len() >= 3 * ld + y.len() && ld >= y.len() {
+    let n = y.len()
+    let x0 = x[0..n]
+    let x1 = x[ld..ld + n]
+    let x2 = x[2 * ld..2 * ld + n]
+    let x3 = x[3 * ld..3 * ld + n]
+    let (c0, c1, c2, c3) = (std.simd.f64x4.splat(c[0]), std.simd.f64x4.splat(c[1]), std.simd.f64x4.splat(c[2]), std.simd.f64x4.splat(c[3]))
+    let i: u64 = 0
+    while i + 4 <= n {
+        let s = std.simd.f64x4.fma(c0, std.simd.f64x4.load_slice(x0, i), std.simd.f64x4.load_slice(y, i))
+        s = std.simd.f64x4.fma(c1, std.simd.f64x4.load_slice(x1, i), s)
+        s = std.simd.f64x4.fma(c2, std.simd.f64x4.load_slice(x2, i), s)
+        s = std.simd.f64x4.fma(c3, std.simd.f64x4.load_slice(x3, i), s)
+        std.simd.f64x4.store_slice(s, mut y, i)
+        i += 4
+    }
+    while i < n {
+        y[i] += c[0] * x0[i] + c[1] * x1[i] + c[2] * x2[i] + c[3] * x3[i]
+        i += 1
+    }
+}
+
+/// `y += c * x`.
+pub fn axpy(c: f64, x: [f64], mut y: [f64]) requires x.len() == y.len() {
+    for i in 0..y.len() {
+        y[i] += c * x[i]
+    }
+}
+
+/// `y += coef[0] * row 0 + coef[1] * row 1 + ...` for the rows of `x`, which start `ld` apart.
+pub fn add_rows(coef: [f64], x: [f64], ld: u64, mut y: [f64]) {
+    let rows = coef.len()
+    let n = y.len()
+    let r: u64 = 0
+    while r + 4 <= rows {
+        axpy4([coef[r], coef[r + 1], coef[r + 2], coef[r + 3]], x[r * ld..(r + 3) * ld + n], ld, mut y)
+        r += 4
+    }
+    while r < rows {
+        axpy(coef[r], x[r * ld..r * ld + n], mut y)
+        r += 1
+    }
+}
+
+/// Rows `i..i + 4` and columns `j..j + 8` of `out = a b`, summed in registers and stored once.
+@inline(always)
+priv fn mul_tile(a: [f64], b: [f64], n: u64, i: u64, j: u64, mut out: [f64]) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let (r0, r1, r2, r3) = (zero, zero, zero, zero)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let (a0, a1, a2, a3) = (a[i * n..(i + 1) * n], a[(i + 1) * n..(i + 2) * n], a[(i + 2) * n..(i + 3) * n], a[(i + 3) * n..(i + 4) * n])
+    for k in 0..n {
+        let lo = std.simd.f64x4.load_slice(b, k * n + j)
+        let hi = std.simd.f64x4.load_slice(b, k * n + j + 4)
+        let (c0, c1, c2, c3) = (std.simd.f64x4.splat(a0[k]), std.simd.f64x4.splat(a1[k]), std.simd.f64x4.splat(a2[k]), std.simd.f64x4.splat(a3[k]))
+        r0 = std.simd.f64x4.fma(c0, lo, r0)
+        s0 = std.simd.f64x4.fma(c0, hi, s0)
+        r1 = std.simd.f64x4.fma(c1, lo, r1)
+        s1 = std.simd.f64x4.fma(c1, hi, s1)
+        r2 = std.simd.f64x4.fma(c2, lo, r2)
+        s2 = std.simd.f64x4.fma(c2, hi, s2)
+        r3 = std.simd.f64x4.fma(c3, lo, r3)
+        s3 = std.simd.f64x4.fma(c3, hi, s3)
+    }
+    std.simd.f64x4.store_slice(r0, mut out, i * n + j)
+    std.simd.f64x4.store_slice(s0, mut out, i * n + j + 4)
+    std.simd.f64x4.store_slice(r1, mut out, (i + 1) * n + j)
+    std.simd.f64x4.store_slice(s1, mut out, (i + 1) * n + j + 4)
+    std.simd.f64x4.store_slice(r2, mut out, (i + 2) * n + j)
+    std.simd.f64x4.store_slice(s2, mut out, (i + 2) * n + j + 4)
+    std.simd.f64x4.store_slice(r3, mut out, (i + 3) * n + j)
+    std.simd.f64x4.store_slice(s3, mut out, (i + 3) * n + j + 4)
+}
+
+/// `out = a b` for square matrices of side `n`, where `b` is symmetric.
+pub fn mul_symmetric(a: [f64], b: [f64], n: u64, mut out: [f64]) requires a.len() == n * n && b.len() == n * n && out.len() == n * n {
+    let rows = n - n % 4
+    let cols = n - n % 8
+    for j in 0..cols / 8 {
+        for i in 0..rows / 4 { mul_tile(a, b, n, 4 * i, 8 * j, mut out) }
+    }
+    // By symmetry, the columns past the last tile are rows of `b` too.
+    for i in 0..rows {
+        for j in cols..n { out[i * n + j] = dot(a[i * n..(i + 1) * n], b[j * n..(j + 1) * n]) }
+    }
+    for i in rows..n {
+        std.slice.fill(mut out[i * n..(i + 1) * n], 0.0)
+        add_rows(a[i * n..(i + 1) * n], b, n, mut out[i * n..(i + 1) * n])
+    }
+}
+
+/// `acc[i] += (x[i] - p)^2`: one dimension of a squared distance to a point.
+pub fn add_sq_diff(x: [f64], p: f64, mut acc: [f64]) requires x.len() == acc.len() {
+    for i in 0..acc.len() {
+        let t = x[i] - p
+        acc[i] += t * t
+    }
+}
+
+/// `sq[i] = exp(-sq[i] / d)`: squared distances become correlations.
+pub fn correlate(mut sq: [f64], d: f64) {
+    let n = sq.len()
+    let rate = std.simd.f64x4.splat(-1.0 / d)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(exp_neg(std.simd.f64x4.load_slice(sq, i) * rate), mut sq, i)
+        i += 4
+    }
+    if i < n {
+        let tail: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for j in i..n { tail[j - i] = sq[j] }
+        let out = std.simd.f64x4.to_array(exp_neg(std.simd.f64x4.from_array(tail) * rate))
+        for j in i..n { sq[j] = out[j - i] }
+    }
+}
+
+/// `2^k` for the integer `k` that adding `ROUND` left in the low bits of `z`.
+@inline(always) @overflow(wrap)
+priv fn exp2_lane(z: f64) -> f64 { std.f64.from_bits((z.to_bits() + 1023) << 52) }
+
+/// `e^x` in every lane for `x <= 0`, within 2 ulp. Below `-708`, where the result would be
+/// subnormal, it answers `e^-708`: nothing beside the unit diagonal of a correlation matrix.
+///
+/// `y = k ln2 + r` with `|r| <= ln2 / 2`, then the Taylor series to `r^13` by Horner's rule.
+@inline(always)
+pub fn exp_neg(x: simd<f64, 4>) -> simd<f64, 4> {
+    let lo = std.simd.f64x4.splat(-708.0)
+    let y = std.simd.f64x4.select(x > lo, x, lo)
+    let round = std.simd.f64x4.splat(ROUND)
+    let z = std.simd.f64x4.fma(y, std.simd.f64x4.splat(INV_LN2), round)
+    let k = z - round
+    let r = std.simd.f64x4.fma(k, std.simd.f64x4.splat(-LN2_HI), y)
+    r = std.simd.f64x4.fma(k, std.simd.f64x4.splat(-LN2_LO), r)
+    let p = std.simd.f64x4.splat(1.605_904_383_682_161_5e-10)
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(2.087_675_698_786_81e-9))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(2.505_210_838_544_172e-8))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(2.755_731_922_398_589e-7))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(2.755_731_922_398_589e-6))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(2.480_158_730_158_73e-5))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(1.984_126_984_126_984e-4))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(1.388_888_888_888_889e-3))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(8.333_333_333_333_333e-3))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(4.166_666_666_666_666_4e-2))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(0.166_666_666_666_666_66))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(0.5))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(1.0))
+    p = std.simd.f64x4.fma(p, r, std.simd.f64x4.splat(1.0))
+    let lanes = std.simd.f64x4.to_array(z)
+    let scale = std.simd.f64x4.from_array([exp2_lane(lanes[0]), exp2_lane(lanes[1]), exp2_lane(lanes[2]), exp2_lane(lanes[3])])
+    p * scale
+}
+
+/// Scales `col` by `inv` into `row`, takes `row^2` off `var` and `row * ref` off `cov`, and answers the
+/// first index with the largest `cov^2 / var`. Index `used` is ruled out for good, as is any
+/// whose variance has fallen to `lagp.TOL`.
+pub fn absorb(col: [f64], inv: f64, ref: f64, mut row: [f64], mut var: [f64], mut cov: [f64], used: u64) -> u64
+    requires row.len() == col.len() && var.len() == col.len() && cov.len() == col.len() {
+    let n = col.len()
+    var[used] = std.f64.NEG_INFINITY
+    let scale = std.simd.f64x4.splat(inv)
+    let minus_ref = std.simd.f64x4.splat(-ref)
+    let tol = std.simd.f64x4.splat(lagp.TOL)
+    let none = std.simd.f64x4.splat(-1.0)
+    let top = -1.0
+    let best: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let l = std.simd.f64x4.load_slice(col, i) * scale
+        let v = std.simd.f64x4.load_slice(var, i) - l * l
+        let c = std.simd.f64x4.fma(minus_ref, l, std.simd.f64x4.load_slice(cov, i))
+        std.simd.f64x4.store_slice(l, mut row, i)
+        std.simd.f64x4.store_slice(v, mut var, i)
+        std.simd.f64x4.store_slice(c, mut cov, i)
+        let score = std.simd.f64x4.select(v > tol, c * c / v, none)
+        if std.simd.boolx4.any(score > std.simd.f64x4.splat(top)) {
+            for j in 0..4 {
+                if score.lane(j) > top {
+                    top = score.lane(j)
+                    best = i + j
+                }
+            }
+        }
+        i += 4
+    }
+    while i < n {
+        let l = col[i] * inv
+        row[i] = l
+        var[i] -= l * l
+        cov[i] -= ref * l
+        if var[i] > lagp.TOL && cov[i] * cov[i] / var[i] > top {
+            top = cov[i] * cov[i] / var[i]
+            best = i
+        }
+        i += 1
+    }
+    best
+}
