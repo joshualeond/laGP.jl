@@ -1,0 +1,400 @@
+/// How a Gaussian process learns the drag on Hubble. Baku renders everything solid; this film joins its three shots and
+/// draws the words, the chart and the labels over them. Every number comes from `data/`.
+namespace bloodshot.hubble
+
+const FACE: u8 = 16u8
+const MIX: u64 = 20 // frames of dissolve between shots
+const SHOTS: u64 = 4
+const START: [u64; 4] = [0, 235, 1055, 1995]
+const LEN: [u64; 4] = [255, 840, 960, 240]
+/// Where each shot starts in its footage: the last returns to the first one's scene.
+const FROM: [u64; 4] = [0, 0, 0, 300]
+const FRAMES: u64 = 2235
+const WIND: u64 = 235
+const LAND: u64 = 1055
+const LAST: u64 = 1995
+/// Frames of the wind shot: when the chart appears, when the sweep starts and ends, and when the small GP takes over.
+const CHART: u64 = 72
+const SWEEP: u64 = 150
+const SWEPT: u64 = 345
+const LEARN: u64 = 385
+
+const WHITE: u32 = 0xf2f6fcu32
+const SOFT: u32 = 0xa9b8ceu32
+const GOLD: u32 = 0xffc857u32
+const BLUE: u32 = 0x8fd0ffu32
+
+@derive(std.Json)
+struct Step { pitch: u64, cd: f64, mean: Vec<f64>, sd: Vec<f64> }
+@derive(std.Json)
+struct Dot { yaw: f64, pitch: f64, cd: f64 }
+@derive(std.Json)
+struct Visit { at: Dot }
+@derive(std.Json)
+struct Story { curve: Vec<f64>, steps: Vec<Step>, visits: Vec<Visit> }
+@derive(std.Json)
+struct Wind { lands: Vec<u64>, pitch: Vec<f64> }
+@derive(std.Json)
+struct Land { pins: Vec<Vec<f64>> }
+
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+fn clamp(x: f32, lo: f32, hi: f32) -> f32 { std.num.max<f32>(lo, std.num.min<f32>(hi, x)) }
+fn ease(t: f32) -> f32 { let u = clamp(t, 0.0, 1.0); u * u * (3.0 - 2.0 * u) }
+fn ink(hex: u32, alpha: f32) -> ui.Color {
+    ui.Color.srgb(((hex >> 16u32) & 255u32).to_u8(), ((hex >> 8u32) & 255u32).to_u8(), (hex & 255u32).to_u8(), alpha)
+}
+/// 1 from frame `a` to `b`, with eight frames of fade at each end.
+fn during(f: u64, a: u64, b: u64) -> f32 {
+    if f < a || f >= b { return 0.0 }
+    std.num.min<f32>(1.0, std.num.min<f32>((f - a + 1).to_f32(), (b - f).to_f32()) / 8.0)
+}
+
+// ── type ───────────────────────────────────────────────────────────────────────────────────────
+
+/// A line of type, measured once before the film starts.
+struct Line { text: str, size: f32, hex: u32, em: f32, base: f32 }
+
+fn say(text: str, size: f32, hex: u32) -> Line needs { bloodshot.TextHost } {
+    let m = bloodshot.exact_font_metrics(100.0, FACE)
+    Line { text: text.clone(), size, hex, em: bloodshot.exact_advance(text, 100.0, FACE) / 100.0, base: (m.ascent - m.descent) / 100.0 }
+}
+
+/// Sets `l` with its baseline at `y`. `align` is 0 for left of `x`, 0.5 for centred, 1 for right.
+fn put(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, l: Line, x: f32, y: f32, align: f32, show: f32) {
+    if show < 0.01 { return }
+    let w = l.em * l.size
+    let lh = bloodshot.line_height(l.size)
+    let left = x - w * align
+    // The linter counts some symbols as wider than CoreText draws them: leave room.
+    let room = std.num.max<f32>(w, std.num.min<f32>(w * 1.2 + l.size, stage.canvas.w - 12.0 - left))
+    let g = stage.place_at(mut view, key, left, y - (lh + l.base * l.size) * 0.5, room, lh)
+    let st = view.style(ui.Style { font: ui.Font.sized(l.size, FACE), color: .Some(ink(l.hex, show)) })
+    view.text_box("t", l.text, ui.Sizing.Fixed { pt: room }, ui.Sizing.Fixed { pt: lh }, st)
+    stage.glide_last_at(view, 1.0)
+    view.end(move g)
+}
+
+/// Words along the bottom from one film frame to another.
+struct Caption { from: u64, to: u64, top: Line, low: Line }
+
+fn caption(shot: u64, from: u64, to: u64, top: str, low: str) -> Caption needs { bloodshot.TextHost } {
+    Caption { from: shot + from, to: shot + to, top: say(top, 25.0, WHITE), low: say(low, 25.0, WHITE) }
+}
+
+fn captions() -> Vec<Caption> needs { bloodshot.TextHost } {
+    [
+        caption(0, 14, 126, "Hubble orbits about 500 km up,", "where there is almost no air.")
+        caption(0, 132, 246, "Almost. What's left hits it at 7.5 km a second,", "and that drag slowly pulls it down.")
+        caption(WIND, 16, 100, "Every molecule that bounces off", "gives Hubble a tiny push.")
+        caption(WIND, 106, 214, "Tilted over, molecules glance off:", "less drag.")
+        caption(WIND, 220, 296, "Face-on, they bounce straight back:", "more drag.")
+        caption(WIND, 302, 376, "So the drag depends on", "the angle Hubble flies at.")
+        caption(WIND, 384, 474, "A simulator works out the drag at one angle", "at a time. Each run gives one dot.")
+        caption(WIND, 480, 606, "A Gaussian process (GP) draws the likely curve", "through the dots, and shows how unsure it is.")
+        caption(WIND, 612, 738, "Run the simulator next where the GP is least sure,", "and the band closes in.")
+        caption(WIND, 744, 832, "After 9 runs, the GP is within 1.5%", "at every angle in between.")
+        caption(LAND, 12, 112, "That was one way to turn.", "Air can hit Hubble from any direction.")
+        caption(LAND, 118, 196, "So researchers ran the simulator", "a million times. Here are 3,000 of those runs.")
+        caption(LAND, 202, 282, "One GP compares every run with every other.", "For a million runs, that table is 8 terabytes.")
+        caption(LAND, 288, 380, "Say we want the drag at one new angle", "that nobody has simulated.")
+        caption(LAND, 388, 492, "Runs at almost the same angle say the most about it.", "So laGP picks 50 of them, and ignores all the others.")
+        caption(LAND, 500, 592, "It fits a small GP to just those 50 runs,", "and that GP predicts the drag here.")
+        caption(LAND, 600, 740, "The next angle gets its own 50 runs", "and its own small GP: the \"local\" in laGP.")
+        caption(LAND, 752, 946, "Repeat for 4,753 angles to draw this surface.", "These are quick GP predictions, not new simulator runs.")
+        caption(LAST, 14, 122, "Tested on 10,000 runs it had never seen,", "laGP was typically off by just 0.76%.")
+        caption(LAST, 128, 226, "All 10,000 predictions took", "the Blood version 6.6 seconds.")
+    ]
+}
+
+// ── the rig ────────────────────────────────────────────────────────────────────────────────────
+
+struct Rig {
+    shots: [bloodshot.VideoPlate; 4]
+    story: Story
+    wind: Wind
+    land: Land
+    captions: Vec<Caption>
+    title: Line
+    feet: [Line; 4]
+    drag_axis: Line
+    learn_axis: Line
+    tilt_axis: Line
+    ticks: Vec<Line>
+    marks: Vec<Line>
+    counts: Vec<Line>
+    key_mean: Line
+    key_band: Line
+    key_truth: Line
+    pins: [Line; 3]
+    // What to look at during the first local fit.
+    asks: [Line; 3]
+    // One per frame of the wind shot, since type is measured before the film starts.
+    tilts: Vec<Line>
+    drags: Vec<Line>
+}
+
+/// `x` to two decimals.
+fn two(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    let tail = n % 100
+    if tail < 10 { "${n / 100}.0$tail" } else { "${n / 100}.$tail" }
+}
+
+/// The curve at a pitch in degrees.
+fn drag_at(s: Story, pitch: f64) -> f64 {
+    let u = std.num.max<f64>(0.0, std.num.min<f64>(pitch + 75.0, 149.999))
+    let i = u.to_u64()
+    let t = u - i.to_f64()
+    s.curve[i] * (1.0 - t) + s.curve[i + 1] * t
+}
+
+fn rig(shots: [bloodshot.VideoPlate; 4], move story: Story, move wind: Wind, move land: Land) -> Rig needs { bloodshot.TextHost } {
+    let tilts: Vec<Line> = []
+    let drags: Vec<Line> = []
+    for p in wind.pitch {
+        let whole = std.f64.round(std.f64.abs(p)).to_u64()
+        let sign = if p < 0.0 && whole > 0 { "-" } else { "" }
+        tilts.push(say("Tilt $sign$whole°", 16.0, SOFT))
+        drags.push(say(two(drag_at(story, p)), 40.0, GOLD))
+    }
+    let counts = [say(if i == 0 { "One run" } else { "${i + 1} runs" }, 40.0, BLUE) for i in 0..story.steps.len()]
+    Rig {
+        captions: captions()
+        title: say("How a Gaussian process learns Hubble's drag", 17.0, SOFT)
+        feet: [
+            say("Not to scale: the Earth is shown smaller, and the gas far denser", 11.0, SOFT)
+            say("Drag coefficient: drag for the area facing the wind. Yaw 0, panels at 0°, other settings mid-range, read off laGP's million-run model", 11.0, SOFT)
+            say("Real simulator runs. Gold runs also differ in the other 6 settings, so they sit above and below the surface", 11.0, SOFT)
+            say("Simulations: Sun, Gramacy and others, with the Los Alamos test-particle code, in helium. Error is root mean square", 11.0, SOFT)
+        ]
+        drag_axis: say("Drag coefficient", 16.0, WHITE), learn_axis: say("Drag coefficient, learned by a GP", 16.0, WHITE)
+        tilt_axis: say("Tilt (pitch), degrees", 13.0, SOFT)
+        ticks: [say(t, 12.0, SOFT) for t in ["-75", "-45", "0", "45", "75"]]
+        marks: [say(t, 12.0, SOFT) for t in ["1", "2", "3", "4"]]
+        key_mean: say("GP's best guess", 12.0, SOFT), key_band: say("Its own 95% range", 12.0, SOFT), key_truth: say("Full model", 12.0, SOFT)
+        pins: [say("Yaw", 15.0, SOFT), say("Pitch", 15.0, SOFT), say("The curve from before", 14.0, GOLD)]
+        asks: [say("The angle we want", 19.0, WHITE), say("50 runs close by", 19.0, GOLD), say("Predicted drag: ${two(story.visits[0].at.cd)}", 19.0, WHITE)]
+        shots, story: move story, wind: move wind, land: move land, counts, tilts: move tilts, drags: move drags
+    }
+}
+
+// ── the chart ──────────────────────────────────────────────────────────────────────────────────
+
+const X0: f32 = 590.0
+const X1: f32 = 912.0
+const Y0: f32 = 388.0
+const Y1: f32 = 142.0
+
+fn cx(i: f32) -> f32 { X0 + (X1 - X0) * i / 150.0 }
+fn cy(cd: f64) -> f32 { Y0 - (Y0 - Y1) * clamp((cd.to_f32() - 1.0) / 3.0, 0.0, 1.0) }
+
+fn line(mut sk: bloodshot.Sketch, a: ui.canvas.Pt, b: ui.canvas.Pt, width: f32, col: ui.Color) {
+    sk.line(a, b, ui.canvas.StrokeStyle { width, ink: col })
+}
+/// `View.canvas` keeps 256 strokes and drops the rest without a word, so longer sketches go in parts.
+fn lay(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, sk: bloodshot.Sketch) {
+    if sk.dropped > 0u32 { stage.record_dropped(sk.dropped.to_u64()) }
+    for part in 0..((sk.n + 239) / 240) {
+        let from = part * 240
+        let to = std.num.min<u64>(from + 240, sk.n)
+        view.canvas("$key$part", ui.Size { w: stage.canvas.w, h: stage.canvas.h }, { mut g, _ =>
+            for i in from..to { g.line(sk.ops[i].a, sk.ops[i].c, sk.styles[i]) }
+        })
+    }
+}
+/// A round dot. Strokes draw above filled shapes, so it is one fat stroke.
+fn dot(mut view: ui.View<bloodshot.PreviewMsg>, key: str, w: f32, h: f32, at: ui.canvas.Pt, r: f32, col: ui.Color) {
+    view.canvas(key, ui.Size { w, h }, { mut g, _ =>
+        g.arc(at, r * 0.5, 0.0, 2.0 * std.f32.PI, ui.canvas.StrokeStyle { width: r, ink: col })
+    })
+}
+
+/// What the GP believes at point `i` while moving from `old` to `now`: its mean, or an edge of its band for `side` 1 or -1.
+fn belief(old: Step, now: Step, t: f32, i: u64, side: f64) -> f64 {
+    let u = t.to_f64()
+    old.mean[i] * (1.0 - u) + now.mean[i] * u + side * 1.96 * (old.sd[i] * (1.0 - u) + now.sd[i] * u)
+}
+
+/// The chart beside the turning telescope at frame `w` of the wind shot.
+fn chart(r: Rig, mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, w: u64, show: f32) {
+    let wide = stage.canvas.w
+    let tall = stage.canvas.h
+    let on = show * ease((w.to_f32() - CHART.to_f32()) / 16.0)
+    if on < 0.01 { return }
+    let learn = ease((w.to_f32() - LEARN.to_f32()) / 20.0)
+    let _ = bloodshot.draw_panel_spec(mut view, "plate", ui.Rect.new(X0 - 44.0, 50.0, X1 - X0 + 68.0, 384.0), bloodshot.PanelSpec { fill: ink(0x050a14u32, 0.95 * on) })
+
+    // How many runs the GP has, and how far it has moved from its last belief to this one.
+    let have: u64 = 0
+    for f in r.wind.lands { if w >= f { have += 1 } }
+    let t = if have > 0 { ease((w - r.wind.lands[have - 1]).to_f32() / 16.0) } else { 0.0f32 }
+    if have > 0 {
+        let now = r.story.steps[have - 1]
+        let old = r.story.steps[if have > 1 { have - 2 } else { 0 }]
+        let grow = if have == 1 { t } else { 1.0f32 }
+        let fill = ink(GOLD, 1.0)
+        for k in 0..75 {
+            let (i, j) = (2 * k, 2 * k + 2)
+            stage.fill_quad_gradient(pt(cx(i.to_f32()), cy(belief(old, now, t, i, 1.0))), pt(cx(j.to_f32()), cy(belief(old, now, t, j, 1.0))),
+                pt(cx(j.to_f32()), cy(belief(old, now, t, j, -1.0))), pt(cx(i.to_f32()), cy(belief(old, now, t, i, -1.0))), fill, fill, fill, fill, 0.26 * grow * on)
+        }
+        let sk = bloodshot.Sketch.new()
+        for k in 0..75 { line(mut sk, pt(cx(2.0 * k.to_f32()), cy(belief(old, now, t, 2 * k, 0.0))), pt(cx(2.0 * k.to_f32() + 2.0), cy(belief(old, now, t, 2 * k + 2, 0.0))), 2.4, ink(GOLD, grow * on)) }
+        lay(mut view, mut stage, "mean", sk)
+    }
+
+    let sk = bloodshot.Sketch.new()
+    let faint = ink(0x6d84a8u32, 0.30 * on)
+    for k in 0..4 { line(mut sk, pt(X0, cy(k.to_f64() + 1.0)), pt(X1, cy(k.to_f64() + 1.0)), 0.7, faint) }
+    // The curve: drawn by the sweep, then left thin behind the GP for comparison.
+    let at = r.wind.pitch[w]
+    let reach = if w < SWEEP { 0.0f32 } else if w < SWEPT { at.to_f32() + 75.0 } else { 150.0f32 }
+    let truth = if learn > 0.0 { ink(WHITE, on * (1.0 - 0.6 * learn)) } else { ink(GOLD, on) }
+    for i in 0..150 {
+        if (i + 1).to_f32() > reach + 0.5 { break }
+        line(mut sk, pt(cx(i.to_f32()), cy(r.story.curve[i])), pt(cx(i.to_f32() + 1.0), cy(r.story.curve[i + 1])), 2.4 - 1.4 * learn, truth)
+    }
+    let x = cx(at.to_f32() + 75.0)
+    if learn > 0.0 && have < 9 {
+        for k in 0..20 { line(mut sk, pt(x, Y1 + k.to_f32() * 12.3), pt(x, Y1 + k.to_f32() * 12.3 + 6.0), 1.0, ink(BLUE, 0.7 * learn * on)) }
+    }
+    lay(mut view, mut stage, "axes", sk)
+    if learn < 1.0 { dot(mut view, "bead", wide, tall, pt(x, cy(drag_at(r.story, at))), 5.5, ink(WHITE, on * (1.0 - learn))) }
+    for i in 0..have {
+        let s = r.story.steps[i]
+        let pop = if i + 1 == have { 1.0 + 1.6 * (1.0 - t) } else { 1.0f32 }
+        dot(mut view, "run$i", wide, tall, pt(cx(s.pitch.to_f32()), cy(s.cd)), 4.6 * pop, ink(BLUE, on))
+    }
+
+    put(mut view, mut stage, "axis", r.drag_axis, X0, 80.0, 0.0, on * (1.0 - learn))
+    put(mut view, mut stage, "axis2", r.learn_axis, X0, 80.0, 0.0, on * learn)
+    put(mut view, mut stage, "drag", r.drags[w], X0, 122.0, 0.0, on * clamp(1.0 - 2.0 * learn, 0.0, 1.0))
+    put(mut view, mut stage, "tilt", r.tilts[w], X0 + 92.0, 122.0, 0.0, on * clamp(1.0 - 2.0 * learn, 0.0, 1.0))
+    if have > 0 { put(mut view, mut stage, "count", r.counts[have - 1], X0, 122.0, 0.0, on) }
+    let places: [f32; 5] = [0.0, 30.0, 75.0, 120.0, 150.0]
+    for i in 0..5 { put(mut view, mut stage, "tick$i", r.ticks[i], cx(places[i]), Y0 + 15.0, 0.5, on) }
+    for i in 0..4 { put(mut view, mut stage, "mark$i", r.marks[i], X0 - 10.0, cy(i.to_f64() + 1.0) + 4.0, 1.0, on) }
+    put(mut view, mut stage, "tilts", r.tilt_axis, (X0 + X1) * 0.5, Y0 + 34.0, 0.5, on)
+
+    // The key, once the GP is on the chart.
+    let k = if have == 0 { 0.0f32 } else if have == 1 { on * t } else { on }
+    if k > 0.01 {
+        let keys = bloodshot.Sketch.new()
+        line(mut keys, pt(738.0, 98.0), pt(758.0, 98.0), 2.4, ink(GOLD, k))
+        line(mut keys, pt(738.0, 113.0), pt(758.0, 113.0), 9.0, ink(GOLD, 0.35 * k))
+        line(mut keys, pt(738.0, 128.0), pt(758.0, 128.0), 1.0, ink(WHITE, 0.6 * k))
+        lay(mut view, mut stage, "key", keys)
+        put(mut view, mut stage, "k1", r.key_mean, 765.0, 102.0, 0.0, k)
+        put(mut view, mut stage, "k2", r.key_band, 765.0, 117.0, 0.0, k)
+        put(mut view, mut stage, "k3", r.key_truth, 765.0, 132.0, 0.0, k)
+    }
+}
+
+// ── the picture ────────────────────────────────────────────────────────────────────────────────
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        let f = std.num.min<u64>(sample.frame, FRAMES - 1)
+        let full = ui.Rect.new(0.0, 0.0, stage.canvas.w, stage.canvas.h)
+        let (w, h) = (full.w, full.h)
+        view.stack("film", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut view =>
+            let show: [f32; 4] = [0.0; 4]
+            for i in 0..SHOTS {
+                if f < START[i] || f >= START[i] + LEN[i] { continue }
+                let k = f - START[i]
+                show[i] = if i > 0 { ease((k + 1).to_f32() / (MIX + 1).to_f32()) } else { 1.0f32 }
+                stage.video(r.shots[i], (2 * (k + FROM[i]) + 1) * 1_000_000_000 / 60, full, show[i])
+            }
+            // What the next shot covers fades as it arrives.
+            for i in 0..SHOTS - 1 { show[i] *= 1.0 - show[i + 1] }
+
+            // Panels draw under footage unless they are in a layer.
+            stage.layer_begin(view, bloodshot.gpu.LayerTransform.identity())
+            let dark = ink(0x02050bu32, 1.0)
+            let none = ink(0x02050bu32, 0.0)
+            stage.fill_quad_gradient(pt(0.0, h - 170.0), pt(w, h - 170.0), pt(w, h - 95.0), pt(0.0, h - 95.0), none, none, dark, dark, 0.78)
+            stage.fill_quad_gradient(pt(0.0, h - 95.0), pt(w, h - 95.0), pt(w, h), pt(0.0, h), dark, dark, dark, dark, 0.78)
+            if show[1] > 0.0 { chart(r, mut view, mut stage, f - WIND, show[1]) }
+            put(mut view, mut stage, "title", r.title, 48.0, 48.0, 0.0, during(f, 10, 246))
+            for i in 0..r.captions.len() {
+                let c = r.captions[i]
+                let on = during(f, c.from, c.to)
+                put(mut view, mut stage, "top$i", c.top, 48.0, h - 76.0, 0.0, on)
+                put(mut view, mut stage, "low$i", c.low, 48.0, h - 45.0, 0.0, on)
+            }
+            for i in 0..SHOTS { put(mut view, mut stage, "foot$i", r.feet[i], 48.0, h - 17.0, 0.0, 0.9 * clamp(2.0 * show[i] - 1.0, 0.0, 1.0)) }
+            if show[2] > 0.0 {
+                let k = f - LAND
+                let p = r.land.pins[k]
+                // The labels leave while the camera leans in on the local fits.
+                let on = show[2] * std.num.max<f32>(1.0 - ease((k.to_f32() - 262.0) / 20.0), ease((k.to_f32() - 796.0) / 20.0))
+                put(mut view, mut stage, "yaw", r.pins[0], p[0].to_f32() * w, p[1].to_f32() * h, 0.5, on * ease((k.to_f32() - 90.0) / 30.0))
+                put(mut view, mut stage, "pitch", r.pins[1], p[2].to_f32() * w, p[3].to_f32() * h, 0.5, on * ease((k.to_f32() - 120.0) / 30.0))
+                put(mut view, mut stage, "slice", r.pins[2], p[4].to_f32() * w, p[5].to_f32() * h, 0.5, show[2] * during(k, 44, 138))
+                let (qx, qy) = (p[6].to_f32() * w, p[7].to_f32() * h)
+                put(mut view, mut stage, "ask0", r.asks[0], qx + 14.0, qy - 96.0, 0.0, during(k, 296, 496))
+                put(mut view, mut stage, "ask1", r.asks[1], qx + 62.0, qy + 6.0, 0.0, during(k, 394, 496))
+                put(mut view, mut stage, "ask2", r.asks[2], qx + 62.0, qy + 6.0, 0.0, during(k, 504, 592))
+            }
+            let edge = std.num.min<f32>((f + 1).to_f32() / 14.0, (FRAMES - f).to_f32() / 20.0)
+            stage.layer_end(view)
+            if edge < 1.0 {
+                stage.layer_begin(view, bloodshot.gpu.LayerTransform { opacity: 1.0 - edge })
+                let _ = bloodshot.draw_panel_spec(mut view, "black", full, bloodshot.PanelSpec { fill: ink(0u32, 1.0) })
+                stage.layer_end(view)
+            }
+        }
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let home = params.text(bloodshot.TextParam { name: "home", initial: "../..", max_bytes: 1024, help: "Folder holding data/ and footage/" })?
+        let opts = match params.finish()? { .Some(o) => o, .None => return 0u8 }
+        if !bloodshot.register_font_face("/System/Library/Fonts/Supplemental/GillSans.ttc", "GillSans", FACE) {
+            std.sys.Stdio.eprintln("hubble: Gill Sans is missing")
+            return 1u8
+        }
+        let story = std.json.decode<Story>(std.sys.Fs.read_text("$home/data/story.json")?)?
+        let wind = std.json.decode<Wind>(std.sys.Fs.read_text("$home/data/wind.json")?)?
+        let land = std.json.decode<Land>(std.sys.Fs.read_text("$home/data/land.json")?)?
+        let a = bloodshot.VideoSource.open("$home/footage/orbit.mov")?
+        defer a.close()
+        let b = bloodshot.VideoSource.open("$home/footage/wind.mov")?
+        defer b.close()
+        let c = bloodshot.VideoSource.open("$home/footage/land.mov")?
+        defer c.close()
+        let ns = FRAMES * 1_000_000_000 / 30
+        let seq = bloodshot.Seq.new()
+        let _ = seq.beat("Start")
+        seq.seek(ns)
+        bloodshot.run_scene_cli(bloodshot.Scene<Rig> {
+            title: "Hubble's drag", spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), ..bloodshot.CanvasSpec.hd1080p60() }
+            duration_ns: ns, rig: rig([a.plate(), b.plate(), c.plate(), a.plate()], move story, move wind, move land)
+            geometry: bloodshot.Geometry3D {}, tl: seq.compile_timeline()?
+            audio: [], fonts: [bloodshot.FontSpec { slot: FACE, spec: "GillSans" }]
+        }, opts)
+    } catch {
+        bloodshot.Error { detail, .. } => { std.sys.Stdio.eprintln("hubble: $detail"); 1u8 }
+        _ => { std.sys.Stdio.eprintln("hubble: cannot read the files in data/"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}
+
+test "hubble: the shots cover every frame, each overlapping the next by one dissolve" {
+    assert START[3] + LEN[3] == FRAMES
+    for i in 0..3 { assert START[i] + LEN[i] == START[i + 1] + MIX }
+}
+test "hubble: two decimals" {
+    assert two(3.3051) == "3.31"
+    assert two(2.0) == "2.00"
+    assert two(1.046) == "1.05"
+}
